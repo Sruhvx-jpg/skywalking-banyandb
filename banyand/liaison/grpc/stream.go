@@ -70,6 +70,7 @@ type streamService struct {
 	metrics         *metrics
 	queryBudget     *protector.QueryBudget
 	protector       protector.Memory
+	diskGuard       *diskBackpressureGuard
 	writeConfig     *writeSessionConfig
 	writeTimeout    time.Duration
 	maxWaitDuration time.Duration
@@ -255,6 +256,9 @@ type streamRecv struct {
 }
 
 func (s *streamService) Write(stream streamv1.StreamService_WriteServer) error {
+	if err := s.diskGuard.check(); err != nil {
+		return err
+	}
 	s.metrics.totalStreamStarted.Inc(1, "stream", "write")
 	start := time.Now()
 	var cfg writeSessionConfig

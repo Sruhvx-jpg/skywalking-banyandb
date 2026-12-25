@@ -66,6 +66,7 @@ type tsTable struct {
 	l                *logger.Logger
 	introductions    chan *introduction
 	p                common.Position
+	diskWatermarks   *storage.DiskWatermarks
 	group            string
 	root             string
 	gc               garbageCleaner
@@ -341,6 +342,7 @@ func newTSTable(fileSystem fs.FileSystem, rootPath string, p common.Position,
 	if err != nil {
 		return nil, err
 	}
+	t.diskWatermarks = storage.NewDiskWatermarks()
 	t.startLoop(epoch)
 	return t, nil
 }
@@ -352,6 +354,7 @@ func newTSTableWithLease(fileSystem fs.FileSystem, rootPath string, p common.Pos
 	if err != nil {
 		return nil, err
 	}
+	t.diskWatermarks = storage.NewDiskWatermarks()
 	t.startLoop(epoch)
 	return t, nil
 }

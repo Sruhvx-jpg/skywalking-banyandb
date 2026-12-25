@@ -47,7 +47,7 @@ When an operator designates a lifecycle stage (e.g., `cold`) with S3 storage, th
 6. **Thanos-Style Crash Recovery Switch**: Checkpoint tracking (`cloud_offload_progress.json`) paired with a 3-mode switch (`auto`, `restart`, `halt-and-alert`) ensures unattended Kubernetes pods never hang on interactive prompts after power cuts or restarts.
 7. **Zero-Staging HTTP Range-GET Query Path**: Data nodes never download multi-gigabyte segment archives. Columnar slices (`timestamps.bin`, `fv.bin`) stream on demand via an L1 RAM / L2 NVMe block cache (`FileCache`).
 8. **Cross-Replica Compactor & Delayed GC**: Out-of-band maintenance worker merges parts across replica namespaces using native merge algorithms, publishing consolidated manifests with a 1-hour delayed deletion queue protecting active readers.
-9. **Encapsulated Dual Upload Strategy & Shared Driver Reuse**: Reuses existing `pkg/fs/remote/aws` (`s3FS`) and `config.S3Config`, adding `Endpoint` and `UsePathStyle` for MinIO/Ceph compatibility. Encapsulates the dual upload strategy (single PUT for < 16 MB vs chunked Multipart Upload for ≥ 16 MB) completely inside `s3FS.Upload()` via AWS SDK v2 `manager.Uploader`. High-level callers (`backup` and `lifecycle`) stay completely decoupled from Multipart Upload state and `upload_id` tokens, calling `fs.Upload(ctx, path, reader)` uniformly. Extends `remote.FS` with targeted optional sub-interfaces (`StatFS`, `RangeReaderFS`, `IncompleteUploadCleaner`), omitting granular `MultipartFS` from public caller interfaces.
+9. **Encapsulated Dual Upload Strategy & Shared Driver Reuse**: Reuses existing `pkg/fs/remote/aws` (`s3FS`) and `config.S3Config`, adding `Endpoint` and `UsePathStyle` for MinIO/Ceph compatibility. Encapsulates the dual upload strategy (single PUT for < 16 MB vs chunked Multipart Upload for ≥ 16 MB) completely inside `s3FS.Upload()` via AWS SDK v2 `transfermanager.Client` (`feature/s3/transfermanager`, superseding deprecated `feature/s3/manager`). High-level callers (`backup` and `lifecycle`) stay completely decoupled from Multipart Upload state and `upload_id` tokens, calling `fs.Upload(ctx, path, reader)` uniformly. Extends `remote.FS` with targeted optional sub-interfaces (`StatFS`, `ConditionalUploader`, `RangeReaderFS`, `IncompleteUploadCleaner`), omitting granular `MultipartFS` from public caller interfaces.
 
 ### Unified Storage Hierarchy & Side Residence Mapping
 
@@ -216,7 +216,7 @@ The agent streams sealed parts to the remote bucket under `s3://<bucket>/<prefix
 - **Caller-Agnostic Upload Primitive**: The offloader caller does not manage multipart upload lifecycles, chunk tokens, or branch between single PUT and MPU. It uniformly calls `fs.Upload(ctx, remotePath, reader)`.
 - **Encapsulated Dual Strategy in `s3FS.Upload()`**:
   - **Lightweight Components (< 16 MB)**: Handled transparently by the driver via single `PutObject` calls (e.g. `meta.bin`, `bloom-0`).
-  - **Heavy Column Blocks (≥ 16 MB)**: Handled transparently by the driver via AWS SDK v2 `manager.Uploader` in 8 MB chunks streamed concurrently with bounded memory buffers (`PartSize: 8MB`, `Concurrency: 4-8`).
+  - **Heavy Column Blocks (≥ 16 MB)**: Handled transparently by the driver via AWS SDK v2 `transfermanager.Client` (`MultipartUploadThreshold: 16MB`, `PartSizeBytes: 8MB`, `Concurrency: 4`, `FailTimeout: 10s`) streaming 8 MB chunks concurrently with bounded memory buffers.
 - **File-Level Local Checkpointing (`cloud_offload_progress.json`)**: Checkpoints uploaded immutable files locally on NVMe strictly for crash resumption, decoupling the checkpoint from raw in-flight S3 MPU chunk state. Written atomically via temp-file rename (`.tmp` $\to$ `.json`):
   ```json
   {
@@ -248,7 +248,7 @@ Formal durability verification is established through a 3-phase CRC32C checksum 
 2. **In-Flight Cloud Enforcement**: The agent attaches `localCRC32C` to the S3 upload request (`x-amz-checksum-crc32c`). S3 calculates the checksum on the fly; if network corruption or bit rot occurs in transit, S3 **rejects the upload immediately with a `400 BadDigest` error**.
 3. **Post-Upload Formal Verification**: The agent issues a zero-egress `HeadObject` call to S3 and verifies:
    - **Byte-Length Match**: Remote `ContentLength` matches the local part component byte size exactly.
-   - **Checksum Match**: Remote `ChecksumCRC32C` matches `localCRC32C` identically.
+   - **Checksum Match**: Remote `ChecksumCRC32C` (fetched with `ChecksumMode: ENABLED`) matches `localCRC32C` identically — plain base64 CRC32C for single-PUT files (`< 16 MB`), or S3 composite 8 MB-part CRC32C (`<base64>-<partCount>`) for multipart files (`≥ 16 MB`).
 
 Only after **100% of the parts** in the shard pass their checksum verification does the agent commit the snapshot:
 1. **Pre-Manifest Schema Sync**: The agent verifies that the immutable schema snapshot (`schemas/rev-<revision>.json`) is durable in S3 **before** publishing the manifest, eliminating any crash window with un-decodable data.
@@ -383,8 +383,8 @@ lifecycle \
    ```
 
 #### Step 3: Scheduled S3 Multipart Upload Garbage Collector
-Because `s3FS.Upload()` encapsulates `manager.Uploader` and never returns `upload_id` to callers, incomplete Multipart Upload cleanup operates in two explicit layers:
-- **In-Process Errors & Cancellation**: `manager.Uploader` keeps `LeavePartsOnError: false` (default), which attempts abort on failure but does not guarantee cleanup. The SDK uses the upload context for abort and ignores abort errors; cancellation, network failures, or denied permissions can therefore leave orphaned parts even without a process crash. The scheduled sweep covers these leftovers as well as hard crashes. Any driver-level cleanup retry must use its own bounded context rather than the canceled upload context. See the [SDK implementation](https://github.com/aws/aws-sdk-go-v2/blob/main/feature/s3/manager/upload.go).
+Because `s3FS.Upload()` encapsulates `transfermanager.Client` and never returns `upload_id` to callers, incomplete Multipart Upload cleanup operates in two explicit layers:
+- **In-Process Errors & Cancellation**: `transfermanager.Client` aborts incomplete multipart uploads on failure using a fresh bounded context (`FailTimeout: 10s`) so aborts still run even if the upload context was canceled. Network failures or denied permissions can still leave orphaned parts, so the scheduled sweep covers these leftovers as well as hard crashes.
 - **Hard Crashes (`SIGKILL` / OOM / Node Reboot)**: Uncommitted Multipart Upload chunks remain invisible to normal `ListObjects`/`DeleteObject` calls and consume billable storage indefinitely until explicitly aborted. S3 itself acts as the source of truth for active upload IDs.
 - **Explicit Scheduled Sweep**: Orphan cleanup is **not immediate** after a crash in `auto` mode—it runs strictly as a **scheduled background sweep** on agent startup and on a periodic 24-hour ticker. If the backend implements `remote.IncompleteUploadCleaner`, the manager calls `AbortIncompleteUploads(ctx, clusterPrefix, orphanTTL)` (where `orphanTTL` defaults to `--lifecycle-orphan-mpu-ttl=24h`):
   1. Paginates `s3.ListMultipartUploads` under `clusterPrefix` (`KeyMarker` / `UploadIdMarker` until `!IsTruncated`, since S3 caps responses at 1,000 entries per page).
@@ -541,38 +541,36 @@ The driver directly builds on BanyanDB's existing `type s3FS struct` in `pkg/fs/
   Exposed via CLI flags `--s3-endpoint` and `--s3-use-path-style=true`. Enables seamless compatibility with MinIO, Ceph Object Gateway, and Cloudflare R2 without custom forks.
 
 #### Step 2: Encapsulated Dual-Strategy Uploader (`s3FS.Upload`)
-Instead of exposing granular MPU primitives (`CreateMultipart`, `UploadPart`, etc.) to callers, `s3FS.Upload()` internally encapsulates the dual upload strategy using the official AWS SDK v2 manager (`github.com/aws/aws-sdk-go-v2/feature/s3/manager`):
+Instead of exposing granular MPU primitives (`CreateMultipart`, `UploadPart`, etc.) to callers, `s3FS.Upload()` internally encapsulates the dual upload strategy using the official AWS SDK v2 transfer manager (`github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager`, superseding deprecated `feature/s3/manager`):
 - **Unified Caller Contract**: Callers (`banyand/backup` and `banyand/backup/lifecycle`) strictly invoke `fs.Upload(ctx, remotePath, reader)`. Callers do not manage upload IDs, part numbers, or chunk buffers.
 - **Driver-Internal Decision Engine**:
   ```go
-  func (s *s3FS) Upload(ctx context.Context, path string, data io.Reader) error {
-      key := s.getFullPath(path)
-      uploader := manager.NewUploader(s.client, func(u *manager.Uploader) {
-          u.PartSize = 8 * 1024 * 1024 // 8 MB chunks
-          u.Concurrency = 4            // Bounded concurrency (prevents memory exhaustion)
+  func newTransferClient(client *s3.Client) *transfermanager.Client {
+      return transfermanager.New(client, func(o *transfermanager.Options) {
+          o.PartSizeBytes = 8 * 1024 * 1024            // 8 MiB multipart chunks
+          o.MultipartUploadThreshold = 16 * 1024 * 1024 // < 16 MiB uses single PutObject
+          o.Concurrency = 4                             // Bounded concurrency
+          o.FailTimeout = 10 * time.Second              // Fresh context for AbortMultipartUpload on cancel/error
       })
-
-      _, err := uploader.Upload(ctx, &s3.PutObjectInput{
-          Bucket:            aws.String(s.bucket),
-          Key:               aws.String(key),
-          Body:              data,
-          ChecksumAlgorithm: s.checksumAlgorithm,
-          StorageClass:      s.storageClass,
-      })
-      return err
   }
   ```
 - **Transparent Execution**:
-  - Files < 16 MB: The uploader automatically executes a single, fast `PutObject` call in memory.
-  - Files ≥ 16 MB: The uploader automatically initiates a Multipart Upload, streaming 8 MB chunks concurrently with bounded memory buffers (`PartSize: 8MB`, `Concurrency: 4`, `LeavePartsOnError: false`), attempting best-effort abort on in-process errors or context cancellation; scheduled cleanup handles failed aborts as described in Subsystem 3.
+  - Files < 16 MB: The transfer manager automatically executes a single, fast `PutObject` call with `ChecksumAlgorithm: CRC32C`.
+  - Files ≥ 16 MB: The transfer manager automatically initiates a Multipart Upload, streaming 8 MB chunks concurrently with bounded memory buffers (`PartSizeBytes: 8MB`, `Concurrency: 4`) and aborting on a fresh `10s` `FailTimeout` context on errors or cancellation; scheduled cleanup handles failed aborts as described in Subsystem 3.
 
 #### Step 3: Capability Sub-Interface Extensions on `remote.FS`
-To keep `remote.FS` minimal while supporting verification, query Range-GETs, and post-crash orphan Multipart Upload cleanup, targeted optional capability sub-interfaces are introduced:
+To keep `remote.FS` minimal while supporting verification, write-once manifests, query Range-GETs, and post-crash orphan Multipart Upload cleanup, targeted optional capability sub-interfaces are introduced:
 ```go
 // StatFS provides metadata inspection for pre-pruning integrity audits.
 type StatFS interface {
     remote.FS
     Stat(ctx context.Context, path string) (ObjectInfo, error)
+}
+
+// ConditionalUploader writes an object only when no cloud object exists at path yet (IfNoneMatch: "*").
+type ConditionalUploader interface {
+    remote.FS
+    UploadIfNotExists(ctx context.Context, path string, data io.Reader) error
 }
 
 // RangeReaderFS provides byte-slice streaming for zero-staging query execution.
@@ -697,7 +695,7 @@ Subsystem 7 eliminates external metadata dependencies during catastrophic failur
 | **Lifecycle & Offloading** | In-memory MemTable flusher, local segment timestamp boundary rotation, TTL calculation. | S3 Lifecycle Agent offloader (`banyand/backup/lifecycle`), S3 CRC32C checksum auditor, local NVMe pruning gate (`StatFS`), file-level `cloud_offload_progress.json` resume. |
 | **Compactor** | Local single-shard merger, sorted K-way iterator (`mergeParts` $\to$ `mergeBlocks`). | Remote S3 Compactor daemon, atomic S3 `.snp` manifest swapping, delayed GC queue. |
 | **Cluster Metadata** | Native metadata schema repository (`banyand/metadata`), node discovery, group catalog tracking. | Protobuf extensions (`CloudStorage` sub-message on `LifecycleStage`), `cloud_groups_index.json` local index. |
-| **Remote Driver (`pkg/fs/remote/aws`)** | Basic `s3FS` with single `PutObject`, AWS default config. | Encapsulated dual-strategy `s3FS.Upload()` (`manager.Uploader`), `StatFS` (`s3.HeadObject`), `RangeReaderFS` (`s3.GetObjectInput{Range}`), `IncompleteUploadCleaner` (`ListMultipartUploads` + `AbortMultipartUpload`), `Endpoint` & `UsePathStyle` config for MinIO/Ceph. |
+| **Remote Driver (`pkg/fs/remote/aws`)** | Basic `s3FS` with single `PutObject`, AWS default config. | Encapsulated dual-strategy `s3FS.Upload()` (`transfermanager.Client`), `StatFS` (`s3.HeadObject`), `ConditionalUploader` (`IfNoneMatch: "*"`), `RangeReaderFS` (`s3.GetObjectInput{Range}`), `IncompleteUploadCleaner` (`ListMultipartUploads` + `AbortMultipartUpload`), `Endpoint` & `UsePathStyle` config for MinIO/Ceph. |
 | **Backup Subsystem (`banyand/backup`)** | Snapshot exporter using `remote.FS.Upload()`, 5 GiB S3 cap. | Transparently inherits encapsulated multipart upload (zero 5 GiB cap), custom S3 endpoints, and `Stat()` archive verification. |
 | **Disaster Recovery (`banyand/metadata`, `bydbctl`)** | Manual cluster re-creation, node-local metadata. | Automated remote schema mirroring (`schemas/rev-<rev>.json` + CAS `latest.json`), `bydbctl restore from-remote` zero-state bootstrap from S3. |
 

@@ -148,6 +148,7 @@ func newTSTable(fileSystem fs.FileSystem, rootPath string, p common.Position,
 	l *logger.Logger, _ timestamp.TimeRange, option option, m any,
 ) (*tsTable, error) {
 	t, epoch := initTSTable(fileSystem, rootPath, p, l, option, m)
+	t.diskWatermarks = storage.NewDiskWatermarks()
 	t.startLoop(epoch)
 	return t, nil
 }
@@ -188,6 +189,7 @@ type tsTable struct {
 	getNodes         func() []string
 	l                *logger.Logger
 	p                common.Position
+	diskWatermarks   *storage.DiskWatermarks
 	root             string
 	group            string
 	gc               garbageCleaner

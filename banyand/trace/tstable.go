@@ -72,6 +72,7 @@ type tsTable struct {
 	attributionCh    chan struct{}
 	benchmarkMu      sync.Mutex
 	p                common.Position
+	diskWatermarks   *storage.DiskWatermarks
 	segmentTimeRange timestamp.TimeRange
 	group            string
 	root             string
@@ -361,6 +362,7 @@ func newTSTable(fileSystem fs.FileSystem, rootPath string, p common.Position,
 	l *logger.Logger, segmentTimeRange timestamp.TimeRange, option option, m any,
 ) (*tsTable, error) {
 	t, epoch := initTSTable(fileSystem, rootPath, p, l, option, m)
+	t.diskWatermarks = storage.NewDiskWatermarks()
 	t.segmentTimeRange = segmentTimeRange
 	t.startLoop(epoch)
 	return t, nil

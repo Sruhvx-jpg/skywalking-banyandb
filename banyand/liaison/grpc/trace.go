@@ -82,6 +82,7 @@ type traceService struct {
 	metrics         *metrics
 	queryBudget     *protector.QueryBudget
 	protector       protector.Memory
+	diskGuard       *diskBackpressureGuard
 	writeConfig     *writeSessionConfig
 	writeTimeout    time.Duration
 	maxWaitDuration time.Duration
@@ -331,6 +332,9 @@ type traceRecv struct {
 }
 
 func (s *traceService) Write(stream tracev1.TraceService_WriteServer) error {
+	if err := s.diskGuard.check(); err != nil {
+		return err
+	}
 	s.metrics.totalStreamStarted.Inc(1, "trace", "write")
 	start := time.Now()
 	var cfg writeSessionConfig

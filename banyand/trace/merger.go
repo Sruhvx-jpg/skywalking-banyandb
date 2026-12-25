@@ -385,6 +385,16 @@ func (tst *tsTable) mergeLoop(merges chan *mergerIntroduction, flusherNotifier w
 		case <-ew.Watch():
 			if curSnapshot := tst.currentSnapshot(); curSnapshot != nil {
 				if curSnapshot.epoch > lastProcessedEpoch {
+					if tst.diskWatermarks != nil && tst.diskWatermarks.PauseCompaction(tst.root) {
+						tst.l.Warn().Str("root", tst.root).Msg("pausing background compaction: free disk below 20%")
+						watchEpoch := curSnapshot.epoch
+						curSnapshot.decRef()
+						ew = flusherNotifier.Add(watchEpoch, tst.loopCloser.CloseNotify())
+						if ew == nil {
+							return
+						}
+						continue
+					}
 					if triggerErr := tst.triggerMerge(); triggerErr != nil {
 						curSnapshot.decRef()
 						return

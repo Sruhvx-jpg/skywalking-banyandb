@@ -59,6 +59,11 @@ func (tst *tsTable) mergeLoop(merges chan *mergerIntroduction, flusherNotifier w
 				}
 				defer curSnapshot.decRef()
 				if curSnapshot.epoch != epoch {
+					if tst.diskWatermarks != nil && tst.diskWatermarks.PauseCompaction(tst.root) {
+						tst.l.Logger.Warn().Str("root", tst.root).Msg("pausing background compaction: free disk below 20%")
+						ew = flusherNotifier.Add(curSnapshot.epoch, tst.loopCloser.CloseNotify())
+						return ew == nil
+					}
 					select {
 					case mergeMaxConcurrencyCh <- struct{}{}:
 						defer func() {

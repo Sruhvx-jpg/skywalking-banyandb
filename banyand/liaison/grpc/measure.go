@@ -73,6 +73,7 @@ type measureService struct {
 	metrics         *metrics
 	queryBudget     *protector.QueryBudget
 	protector       protector.Memory
+	diskGuard       *diskBackpressureGuard
 	writeConfig     *writeSessionConfig
 	writeTimeout    time.Duration
 	maxWaitDuration time.Duration
@@ -125,6 +126,9 @@ type measureRecv struct {
 }
 
 func (ms *measureService) Write(measure measurev1.MeasureService_WriteServer) error {
+	if err := ms.diskGuard.check(); err != nil {
+		return err
+	}
 	ms.metrics.totalStreamStarted.Inc(1, "measure", "write")
 	start := time.Now()
 	var cfg writeSessionConfig

@@ -28,6 +28,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials/stscreds"
+	"github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
@@ -39,11 +40,14 @@ import (
 // todo: Maybe we can bring in minio, oss
 type s3FS struct {
 	client            *s3.Client
+	transferClient    *transfermanager.Client
 	bucket            string
 	basePath          string
 	checksumAlgorithm types.ChecksumAlgorithm
 	storageClass      types.StorageClass
 }
+
+var _ remote.StatFS = (*s3FS)(nil)
 
 // NewFS creates a new instance of the file system for accessing S3 storage.
 func NewFS(path string, userConfig *config2.FsConfig) (remote.FS, error) {
@@ -68,10 +72,13 @@ func NewFSWithContext(ctx context.Context, path string, userConfig *config2.FsCo
 		return nil, err
 	}
 
+	client := newS3Client(awsCfg, userConfig.S3)
 	fs := &s3FS{
-		client:   newS3Client(awsCfg, userConfig.S3),
-		bucket:   bucket,
-		basePath: basePath,
+		client:            client,
+		transferClient:    newTransferClient(client),
+		bucket:            bucket,
+		basePath:          basePath,
+		checksumAlgorithm: types.ChecksumAlgorithmCrc32c,
 	}
 
 	if userConfig.S3.S3ChecksumAlgorithm != "" {
@@ -99,6 +106,7 @@ func loadAWSConfig(ctx context.Context, s3Cfg *config2.S3Config) (aws.Config, er
 
 func newS3Client(awsCfg aws.Config, s3Cfg *config2.S3Config) *s3.Client {
 	return s3.NewFromConfig(awsCfg, func(o *s3.Options) {
+		o.Retryer = newS3Retryer()
 		if s3Cfg.Endpoint != "" {
 			o.BaseEndpoint = aws.String(s3Cfg.Endpoint)
 		}
@@ -147,20 +155,23 @@ func (s *s3FS) getFullPath(p string) string {
 	return path.Join(s.basePath, p)
 }
 
-func (s *s3FS) Upload(ctx context.Context, path string, data io.Reader) error {
+func (s *s3FS) Stat(ctx context.Context, path string) (remote.ObjectInfo, error) {
 	key := s.getFullPath(path)
 
-	_, err := s.client.PutObject(ctx, &s3.PutObjectInput{
-		Bucket:            aws.String(s.bucket),
-		Key:               aws.String(key),
-		Body:              data,
-		ChecksumAlgorithm: s.checksumAlgorithm,
-		StorageClass:      s.storageClass,
+	resp, err := s.client.HeadObject(ctx, &s3.HeadObjectInput{
+		Bucket:       aws.String(s.bucket),
+		Key:          aws.String(key),
+		ChecksumMode: types.ChecksumModeEnabled,
 	})
 	if err != nil {
-		return err
+		return remote.ObjectInfo{}, wrapS3Error(err)
 	}
-	return nil
+
+	return remote.ObjectInfo{
+		Size:           aws.ToInt64(resp.ContentLength),
+		ETag:           aws.ToString(resp.ETag),
+		ChecksumCRC32C: aws.ToString(resp.ChecksumCRC32C),
+	}, nil
 }
 
 func (s *s3FS) Download(ctx context.Context, path string) (io.ReadCloser, error) {

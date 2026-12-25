@@ -1,0 +1,263 @@
+// Licensed to Apache Software Foundation (ASF) under one or more contributor
+// license agreements. See the NOTICE file distributed with
+// this work for additional information regarding copyright
+// ownership. Apache Software Foundation (ASF) licenses this file to you under
+// the Apache License, Version 2.0 (the "License"); you may
+// not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package lifecycle
+
+import (
+	"context"
+	"encoding/json"
+	"hash/crc32"
+	"io"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
+	"github.com/apache/skywalking-banyandb/pkg/fs/remote"
+	"github.com/apache/skywalking-banyandb/pkg/timestamp"
+)
+
+type auditMemCloudFS struct {
+	*memCloudFS
+	statOverride func(path string, base remote.ObjectInfo) remote.ObjectInfo
+	uploadCalls  atomic.Int32
+}
+
+func newAuditMemCloudFS() *auditMemCloudFS {
+	return &auditMemCloudFS{memCloudFS: newMemCloudFS()}
+}
+
+func (a *auditMemCloudFS) Upload(ctx context.Context, p string, data io.Reader) error {
+	a.uploadCalls.Add(1)
+	return a.memCloudFS.Upload(ctx, p, data)
+}
+
+func (a *auditMemCloudFS) Stat(ctx context.Context, p string) (remote.ObjectInfo, error) {
+	a.mu.Lock()
+	raw, ok := a.objects[p]
+	a.mu.Unlock()
+	if !ok {
+		return a.memCloudFS.Stat(ctx, p)
+	}
+	info := remote.ObjectInfo{
+		Size:           int64(len(raw)),
+		ETag:           `"mem-etag"`,
+		ChecksumCRC32C: encodeCRC32C(crc32.Checksum(raw, crc32cTable)),
+	}
+	if a.statOverride != nil {
+		return a.statOverride(p, info), nil
+	}
+	return info, nil
+}
+
+func createFakeSegment(t *testing.T) string {
+	t.Helper()
+	segDir := filepath.Join(t.TempDir(), "seg-20260601")
+	require.NoError(t, os.MkdirAll(filepath.Join(segDir, "sidx"), 0o700))
+	require.NoError(t, os.MkdirAll(filepath.Join(segDir, "shard-0", "0000000000000001"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(segDir, "metadata"), []byte("seg-meta"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(segDir, "sidx", "0001.seg"), []byte("series-idx"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(segDir, "shard-0", "0000000000000001", "meta.bin"), []byte("part-meta"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(segDir, "shard-0", "0000000000000001", "primary.bin"), []byte("part-data"), 0o600))
+	return segDir
+}
+
+func TestCloudOffloader(t *testing.T) {
+	ctx := context.Background()
+	group := &GroupConfig{
+		Group: &commonv1.Group{
+			Metadata: &commonv1.Metadata{Name: "sw_metric", ModRevision: 7},
+			Catalog:  commonv1.Catalog_CATALOG_MEASURE,
+		},
+		SelfNodeID: "node-1",
+	}
+
+	t.Run("uploads_verifies_commits_cleans_checkpoint_and_skips_second_pass", func(t *testing.T) {
+		segDir := createFakeSegment(t)
+		progressDir := t.TempDir()
+		cloudFS := newAuditMemCloudFS()
+
+		offloader, err := newCloudOffloader(cloudFS, cloudOffloadConfig{
+			ProgressDir:        progressDir,
+			PreUploadCompact:   false,
+			PruneLocalReplicas: false,
+		})
+		require.NoError(t, err)
+
+		require.NoError(t, offloader.offloadSegment(ctx, group, "20260601", segDir, "snap-1"))
+		require.Equal(t, int32(4), cloudFS.uploadCalls.Load())
+
+		manifestKey := "measure/sw_metric/seg-20260601/shard-0/replicas/node-1/manifests/snap-1.snp"
+		rawManifest, ok := cloudFS.objects[manifestKey]
+		require.True(t, ok, "manifest must be committed")
+
+		var got cloudReplicaManifest
+		require.NoError(t, json.Unmarshal(rawManifest, &got))
+		require.Equal(t, int64(7), got.SchemaRevision)
+		require.Equal(t, []string{"0000000000000001"}, got.Parts)
+		require.Len(t, got.Files, 4)
+
+		// Checkpoint deleted after manifest commit.
+		cpEntries, err := os.ReadDir(progressDir)
+		require.NoError(t, err)
+		require.Empty(t, cpEntries)
+
+		// Second pass (prune=false) skips already-committed shard with zero new uploads.
+		require.NoError(t, offloader.offloadSegment(ctx, group, "20260601", segDir, "snap-2"))
+		require.Equal(t, int32(4), cloudFS.uploadCalls.Load())
+	})
+
+	t.Run("stat_size_or_crc_mismatch_aborts_before_manifest_commit", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			override func(string, remote.ObjectInfo) remote.ObjectInfo
+			wantErr  string
+		}{
+			{
+				name: "size_mismatch",
+				override: func(_ string, info remote.ObjectInfo) remote.ObjectInfo {
+					info.Size++
+					return info
+				},
+				wantErr: "cloud size mismatch",
+			},
+			{
+				name: "crc_mismatch",
+				override: func(_ string, info remote.ObjectInfo) remote.ObjectInfo {
+					info.ChecksumCRC32C = "corrupt=="
+					return info
+				},
+				wantErr: "cloud CRC32C mismatch",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				segDir := createFakeSegment(t)
+				cloudFS := newAuditMemCloudFS()
+				cloudFS.statOverride = tc.override
+
+				offloader, err := newCloudOffloader(cloudFS, cloudOffloadConfig{ProgressDir: t.TempDir()})
+				require.NoError(t, err)
+
+				err = offloader.offloadSegment(ctx, group, "20260601", segDir, "snap-1")
+				require.ErrorContains(t, err, tc.wantErr)
+
+				manifestKey := "measure/sw_metric/seg-20260601/shard-0/replicas/node-1/manifests/snap-1.snp"
+				_, committed := cloudFS.objects[manifestKey]
+				require.False(t, committed, "manifest must not commit when Stat audit fails")
+			})
+		}
+	})
+
+	t.Run("quota_error_and_empty_node_id_guards", func(t *testing.T) {
+		segDir := createFakeSegment(t)
+		cloudFS := newAuditMemCloudFS()
+		cloudFS.uploadErr = remote.ErrQuotaExceeded
+
+		offloader, err := newCloudOffloader(cloudFS, cloudOffloadConfig{ProgressDir: t.TempDir()})
+		require.NoError(t, err)
+		require.ErrorIs(t, offloader.offloadSegment(ctx, group, "20260601", segDir, "snap-1"), remote.ErrQuotaExceeded)
+
+		noNode := *group
+		noNode.SelfNodeID = ""
+		require.ErrorContains(t, offloader.offloadSegment(ctx, &noNode, "20260601", segDir, "snap-1"), "self node ID is empty")
+	})
+
+	t.Run("offload_group_to_cloud_filters_expired_segments_and_commits", func(t *testing.T) {
+		snapDir := filepath.Join(t.TempDir(), "20260610T000000")
+		expiredSeg := filepath.Join(snapDir, "sw_metric", "seg-20260601")
+		freshSeg := filepath.Join(snapDir, "sw_metric", "seg-20260609")
+		for _, seg := range []string{expiredSeg, freshSeg} {
+			require.NoError(t, os.MkdirAll(filepath.Join(seg, "shard-0", "0000000000000001"), 0o700))
+			require.NoError(t, os.WriteFile(filepath.Join(seg, "shard-0", "0000000000000001", "meta.bin"), []byte("m"), 0o600))
+		}
+
+		cloudFS := newAuditMemCloudFS()
+		svc := &lifecycleService{
+			progressFilePath: filepath.Join(t.TempDir(), "progress.json"),
+			cloudFSFactory: func(context.Context, *commonv1.CloudStorage) (remote.FS, error) {
+				return cloudFS, nil
+			},
+		}
+		gc := &GroupConfig{
+			Group: &commonv1.Group{
+				Metadata: &commonv1.Metadata{Name: "sw_metric", ModRevision: 3},
+				Catalog:  commonv1.Catalog_CATALOG_MEASURE,
+			},
+			SegmentInterval: dayInterval(1),
+			CloudStorage:    &commonv1.CloudStorage{Provider: "s3", Target: "b1"},
+			SelfNodeID:      "node-1",
+		}
+		deadline := time.Date(2026, 6, 5, 0, 0, 0, 0, time.Local)
+		tr := &timestamp.TimeRange{End: deadline, IncludeStart: true}
+
+		committed, err := svc.offloadGroupToCloud(ctx, gc, snapDir, tr)
+		require.NoError(t, err)
+		require.Equal(t, []string{"20260601"}, committed)
+		_, ok := cloudFS.objects["measure/sw_metric/seg-20260601/shard-0/replicas/node-1/manifests/20260610T000000.snp"]
+		require.True(t, ok)
+		_, freshCommitted := cloudFS.objects["measure/sw_metric/seg-20260609/shard-0/replicas/node-1/manifests/20260610T000000.snp"]
+		require.False(t, freshCommitted)
+	})
+
+	t.Run("quota_single_increment_and_cooldown_skips_retry", func(t *testing.T) {
+		snapDir := filepath.Join(t.TempDir(), "20260610T000000")
+		expiredSeg := filepath.Join(snapDir, "sw_metric", "seg-20260601")
+		require.NoError(t, os.MkdirAll(filepath.Join(expiredSeg, "shard-0", "0000000000000001"), 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(expiredSeg, "shard-0", "0000000000000001", "meta.bin"), []byte("m"), 0o600))
+
+		quotaCounter := &spyCounter{}
+		monitor := newCloudTransferMonitor(&cloudOffloadMetrics{
+			remoteQuotaExceededTotal: quotaCounter,
+		}, nil)
+		cloudFS := newAuditMemCloudFS()
+		cloudFS.uploadErr = remote.ErrQuotaExceeded
+
+		svc := &lifecycleService{
+			progressFilePath: filepath.Join(t.TempDir(), "progress.json"),
+			cloudMonitor:     monitor,
+			cloudFSFactory: func(context.Context, *commonv1.CloudStorage) (remote.FS, error) {
+				return cloudFS, nil
+			},
+		}
+		gc := &GroupConfig{
+			Group: &commonv1.Group{
+				Metadata: &commonv1.Metadata{Name: "sw_metric", ModRevision: 3},
+				Catalog:  commonv1.Catalog_CATALOG_MEASURE,
+			},
+			SegmentInterval: dayInterval(1),
+			CloudStorage:    &commonv1.CloudStorage{Provider: "s3", Target: "b1"},
+			SelfNodeID:      "node-1",
+		}
+		tr := &timestamp.TimeRange{End: time.Date(2026, 6, 5, 0, 0, 0, 0, time.Local), IncludeStart: true}
+
+		_, err := svc.offloadGroupToCloud(ctx, gc, snapDir, tr)
+		require.ErrorIs(t, err, remote.ErrQuotaExceeded)
+		require.Equal(t, float64(1), quotaCounter.total, "quota counter must increment exactly once")
+		require.Equal(t, int32(1), cloudFS.uploadCalls.Load())
+
+		// Second call during cooldown fails fast with zero S3 uploads.
+		_, err = svc.offloadGroupToCloud(ctx, gc, snapDir, tr)
+		require.ErrorIs(t, err, remote.ErrQuotaExceeded)
+		require.Equal(t, int32(1), cloudFS.uploadCalls.Load(), "cooldown must skip S3 upload")
+	})
+}
