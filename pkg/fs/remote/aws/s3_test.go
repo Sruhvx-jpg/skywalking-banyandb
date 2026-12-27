@@ -382,3 +382,91 @@ func TestS3FSStat(t *testing.T) {
 		}
 	})
 }
+
+func TestGetPrefixPathAndListIsolation(t *testing.T) {
+	t.Run("getPrefixPath_preserves_directory_boundaries", func(t *testing.T) {
+		tests := []struct {
+			name     string
+			basePath string
+			prefix   string
+			want     string
+		}{
+			{name: "empty_base_empty_prefix", basePath: "", prefix: "", want: ""},
+			{name: "empty_base_slash_prefix", basePath: "", prefix: "/", want: ""},
+			{name: "base_with_empty_prefix_appends_slash", basePath: "prod", prefix: "", want: "prod/"},
+			{name: "base_with_slash_prefix_appends_slash", basePath: "prod", prefix: "/", want: "prod/"},
+			{name: "base_with_trailing_slash_prefix_preserved", basePath: "prod", prefix: "seg-1/replicas/node-1/", want: "prod/seg-1/replicas/node-1/"},
+			{name: "empty_base_with_trailing_slash_prefix_preserved", basePath: "", prefix: "seg-1/replicas/node-1/", want: "seg-1/replicas/node-1/"},
+			{name: "base_without_trailing_slash_kept_exact", basePath: "prod", prefix: "seg-1/replicas/node-1", want: "prod/seg-1/replicas/node-1"},
+			{name: "leading_slash_trimmed_trailing_slash_kept", basePath: "prod", prefix: "/seg-1/replicas/node-1/", want: "prod/seg-1/replicas/node-1/"},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				fs := &s3FS{basePath: tc.basePath}
+				if got := fs.getPrefixPath(tc.prefix); got != tc.want {
+					t.Fatalf("getPrefixPath(%q) with basePath=%q = %q, want %q", tc.prefix, tc.basePath, got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("list_isolates_replica_and_basepath_prefixes", func(t *testing.T) {
+		t.Setenv("AWS_REGION", "us-east-1")
+		t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+		t.Setenv("AWS_ACCESS_KEY_ID", "test-ak")
+		t.Setenv("AWS_SECRET_ACCESS_KEY", "test-sk")
+
+		allKeys := []string{
+			"prod/seg-1/replicas/node-1/part.bin",
+			"prod/seg-1/replicas/node-10/part.bin",
+			"prod-staging/seg-1/replicas/node-1/part.bin",
+		}
+		var gotPrefixes []string
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			prefix := r.URL.Query().Get("prefix")
+			gotPrefixes = append(gotPrefixes, prefix)
+			var contents strings.Builder
+			for _, k := range allKeys {
+				if strings.HasPrefix(k, prefix) {
+					contents.WriteString(`<Contents><Key>`)
+					contents.WriteString(k)
+					contents.WriteString(`</Key></Contents>`)
+				}
+			}
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?>`+
+				`<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">`+
+				`<Name>my-bucket</Name><IsTruncated>false</IsTruncated>`+
+				contents.String()+`</ListBucketResult>`)
+		}))
+		defer srv.Close()
+
+		fs, err := NewFSWithContext(context.Background(), "my-bucket/prod", &config2.FsConfig{
+			S3: &config2.S3Config{Endpoint: srv.URL, UsePathStyle: true},
+		})
+		if err != nil {
+			t.Fatalf("NewFSWithContext failed: %v", err)
+		}
+
+		replicaFiles, err := fs.List(context.Background(), "seg-1/replicas/node-1/")
+		if err != nil {
+			t.Fatalf("List replica prefix failed: %v", err)
+		}
+		if len(replicaFiles) != 1 || replicaFiles[0] != "seg-1/replicas/node-1/part.bin" {
+			t.Fatalf("replicaFiles = %v, want only node-1 part (not node-10)", replicaFiles)
+		}
+
+		baseFiles, err := fs.List(context.Background(), "")
+		if err != nil {
+			t.Fatalf("List empty prefix failed: %v", err)
+		}
+		if len(baseFiles) != 2 {
+			t.Fatalf("baseFiles = %v, want 2 prod files (excluding prod-staging)", baseFiles)
+		}
+		if gotPrefixes[0] != "prod/seg-1/replicas/node-1/" || gotPrefixes[1] != "prod/" {
+			t.Fatalf("sent prefixes = %v, want [prod/seg-1/replicas/node-1/ prod/]", gotPrefixes)
+		}
+	})
+}

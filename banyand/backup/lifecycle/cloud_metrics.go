@@ -47,6 +47,9 @@ type cloudOffloadMetrics struct {
 	localDiskFreeBytes          meter.Gauge
 	uploadSLABreachTotal        meter.Counter
 	remoteQuotaExceededTotal    meter.Counter
+	interruptedSessionTotal     meter.Counter
+	orphanMPUAbortedTotal       meter.Counter
+	orphanMPUCleanupErrorsTotal meter.Counter
 }
 
 func newCloudOffloadMetrics(omr observability.MetricsRegistry) *cloudOffloadMetrics {
@@ -60,6 +63,9 @@ func newCloudOffloadMetrics(omr observability.MetricsRegistry) *cloudOffloadMetr
 		localDiskFreeBytes:          factory.NewGauge("storage_local_disk_free_bytes", "path"),
 		uploadSLABreachTotal:        factory.NewCounter("lifecycle_upload_sla_breach_total", "group"),
 		remoteQuotaExceededTotal:    factory.NewCounter("lifecycle_remote_quota_exceeded_total", "target", "group"),
+		interruptedSessionTotal:     factory.NewCounter("lifecycle_interrupted_session_total", "group", "segment", "mode"),
+		orphanMPUAbortedTotal:       factory.NewCounter("lifecycle_orphan_mpu_aborted_total", "target", "group"),
+		orphanMPUCleanupErrorsTotal: factory.NewCounter("lifecycle_orphan_mpu_cleanup_errors_total", "target", "group", "reason"),
 	}
 }
 
@@ -231,6 +237,27 @@ func (m *cloudTransferMonitor) recordBacklog(group, diskPath string, pendingByte
 	if m.metrics.localDiskFreeBytes != nil && diskPath != "" {
 		m.metrics.localDiskFreeBytes.Set(float64(freeDiskBytes), diskPath)
 	}
+}
+
+func (m *cloudTransferMonitor) recordInterruptedSession(group, segment, mode string) {
+	if m == nil || m.metrics == nil || m.metrics.interruptedSessionTotal == nil {
+		return
+	}
+	m.metrics.interruptedSessionTotal.Inc(1, group, segment, mode)
+}
+
+func (m *cloudTransferMonitor) recordOrphanMPUAborted(target, group string, count int) {
+	if m == nil || m.metrics == nil || m.metrics.orphanMPUAbortedTotal == nil || count <= 0 {
+		return
+	}
+	m.metrics.orphanMPUAbortedTotal.Inc(float64(count), target, group)
+}
+
+func (m *cloudTransferMonitor) recordOrphanMPUCleanupError(target, group, reason string) {
+	if m == nil || m.metrics == nil || m.metrics.orphanMPUCleanupErrorsTotal == nil {
+		return
+	}
+	m.metrics.orphanMPUCleanupErrorsTotal.Inc(1, target, group, reason)
 }
 
 func isThrottledError(err error) bool {

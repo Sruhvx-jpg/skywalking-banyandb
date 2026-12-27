@@ -42,21 +42,29 @@ import (
 )
 
 type cloudOffloadConfig struct {
-	Monitor            *cloudTransferMonitor
-	ScratchDir         string
-	ProgressDir        string
-	PreUploadCompact   bool
-	PruneLocalReplicas bool
+	Monitor               *cloudTransferMonitor
+	RecoveryLogger        *logger.Logger
+	ScratchDir            string
+	ProgressDir           string
+	ResumeMode            string
+	MaxUploadLifetime     time.Duration
+	CleanupContextTimeout time.Duration
+	PreUploadCompact      bool
+	PruneLocalReplicas    bool
 }
 
 type cloudOffloader struct {
-	fs                 remote.FS
-	statFS             remote.StatFS
-	monitor            *cloudTransferMonitor
-	scratchDir         string
-	progressDir        string
-	preUploadCompact   bool
-	pruneLocalReplicas bool
+	fs                    remote.FS
+	statFS                remote.StatFS
+	monitor               *cloudTransferMonitor
+	recoveryL             *logger.Logger
+	scratchDir            string
+	progressDir           string
+	resumeMode            string
+	maxUploadLifetime     time.Duration
+	cleanupContextTimeout time.Duration
+	preUploadCompact      bool
+	pruneLocalReplicas    bool
 }
 
 type shardOffloadTarget struct {
@@ -109,14 +117,22 @@ func newCloudOffloader(cloudFS remote.FS, cfg cloudOffloadConfig) (*cloudOffload
 	if _, ok := cloudFS.(remote.ConditionalUploader); !ok {
 		return nil, fmt.Errorf("cloud storage backend does not support conditional write-once manifests")
 	}
+	resumeMode := cfg.ResumeMode
+	if resumeMode == "" {
+		resumeMode = defaultResumeMode
+	}
 	return &cloudOffloader{
-		fs:                 cloudFS,
-		statFS:             statFS,
-		monitor:            cfg.Monitor,
-		scratchDir:         cfg.ScratchDir,
-		progressDir:        cfg.ProgressDir,
-		preUploadCompact:   cfg.PreUploadCompact,
-		pruneLocalReplicas: cfg.PruneLocalReplicas,
+		fs:                    cloudFS,
+		statFS:                statFS,
+		monitor:               cfg.Monitor,
+		recoveryL:             cfg.RecoveryLogger,
+		scratchDir:            cfg.ScratchDir,
+		progressDir:           cfg.ProgressDir,
+		resumeMode:            resumeMode,
+		maxUploadLifetime:     cfg.MaxUploadLifetime,
+		cleanupContextTimeout: cfg.CleanupContextTimeout,
+		preUploadCompact:      cfg.PreUploadCompact,
+		pruneLocalReplicas:    cfg.PruneLocalReplicas,
 	}, nil
 }
 
@@ -176,12 +192,14 @@ func (o *cloudOffloader) offloadSegmentWithStats(
 func (o *cloudOffloader) offloadShard(ctx context.Context, target shardOffloadTarget) (shardOffloadStats, error) {
 	group := target.group
 	replicaPrefix := buildReplicaPrefix(group.Catalog, group.Metadata.Name, target.segmentSuffix, target.shardID, group.SelfNodeID)
+	progressPath := o.progressFilePath(group.Metadata.Name, target.segmentSuffix, target.shardID)
 
 	committed, err := o.isShardCommitted(ctx, replicaPrefix)
 	if err != nil {
 		return shardOffloadStats{}, err
 	}
 	if committed {
+		_ = deleteCloudOffloadProgress(progressPath)
 		return shardOffloadStats{}, nil
 	}
 
@@ -194,15 +212,12 @@ func (o *cloudOffloader) offloadShard(ctx context.Context, target shardOffloadTa
 		return shardOffloadStats{}, nil
 	}
 
-	progressPath := o.progressFilePath(group.Metadata.Name, target.segmentSuffix, target.shardID)
-	progress := &cloudOffloadProgress{
-		Group:          group.Metadata.Name,
-		Segment:        "seg-" + target.segmentSuffix,
-		ShardID:        target.shardID,
-		NodeID:         group.SelfNodeID,
-		Status:         "UPLOADING",
-		CompletedFiles: make(map[string]cloudUploadedFile, len(items)),
+	plan, err := o.prepareShardRecovery(ctx, target, replicaPrefix, progressPath, items)
+	if err != nil {
+		return shardOffloadStats{}, err
 	}
+	defer plan.close()
+	progress := plan.progress
 
 	stats := shardOffloadStats{
 		partsIn:  partsIn,
@@ -215,6 +230,23 @@ func (o *cloudOffloader) offloadShard(ctx context.Context, target shardOffloadTa
 		if i+1 < len(items) {
 			progress.UpNext = items[i+1].RelPath
 		}
+		if verified, ok := plan.verifiedFiles[item.RelPath]; ok {
+			stats.files++
+			stats.bytes += verified.Size
+			progress.CompletedFiles[item.RelPath] = verified
+			manifestFiles = append(manifestFiles, cloudManifestFile{
+				Path:           item.RelPath,
+				Size:           verified.Size,
+				ETag:           verified.ETag,
+				ChecksumCRC32C: verified.ChecksumCRC32C,
+			})
+			continue
+		}
+
+		progress.UpdatedAt = time.Now().UTC()
+		if saveErr := saveCloudOffloadProgress(progressPath, progress); saveErr != nil {
+			return shardOffloadStats{}, saveErr
+		}
 
 		uploaded, uploadErr := o.uploadAndVerifyFile(ctx, target.opID, group.CloudStorage.GetTarget(), group.Metadata.Name, "seg-"+target.segmentSuffix, item.LocalPath, replicaPrefix+item.RelPath)
 		if uploadErr != nil {
@@ -223,6 +255,8 @@ func (o *cloudOffloader) offloadShard(ctx context.Context, target shardOffloadTa
 		stats.files++
 		stats.bytes += uploaded.Size
 		progress.CompletedFiles[item.RelPath] = uploaded
+		progress.RetryCount = 0
+		progress.UpdatedAt = time.Now().UTC()
 		if saveErr := saveCloudOffloadProgress(progressPath, progress); saveErr != nil {
 			return shardOffloadStats{}, saveErr
 		}
@@ -271,8 +305,16 @@ func (o *cloudOffloader) uploadAndVerifyFile(ctx context.Context, opID, targetNa
 	if err != nil {
 		return cloudUploadedFile{}, fmt.Errorf("open %q for cloud upload: %w", localPath, err)
 	}
+	uploadCtx := ctx
+	var cancelUpload context.CancelFunc
+	if o.maxUploadLifetime > 0 {
+		uploadCtx, cancelUpload = context.WithTimeout(ctx, o.maxUploadLifetime)
+	}
 	start := time.Now()
-	uploadErr := o.fs.Upload(ctx, remoteKey, f)
+	uploadErr := o.fs.Upload(uploadCtx, remoteKey, f)
+	if cancelUpload != nil {
+		cancelUpload()
+	}
 	uploadDur := time.Since(start)
 	_ = f.Close()
 	if o.monitor != nil {
@@ -304,7 +346,15 @@ func (o *cloudOffloader) progressFilePath(group, segmentSuffix string, shardID u
 	if dir == "" {
 		dir = os.TempDir()
 	}
-	return filepath.Join(dir, fmt.Sprintf("%s_%s_shard-%d_%s", group, segmentSuffix, shardID, cloudOffloadProgressFile))
+	return filepath.Join(dir, cloudProgressFileName(group, segmentSuffix, shardID))
+}
+
+func (o *cloudOffloader) replicaLockPath(group, segmentSuffix string, shardID uint32) string {
+	dir := o.progressDir
+	if dir == "" {
+		dir = os.TempDir()
+	}
+	return replicaLockFilePath(dir, group, segmentSuffix, shardID)
 }
 
 func catalogDirName(catalog commonv1.Catalog) string {
@@ -576,12 +626,25 @@ func (l *lifecycleService) processCloudGroup(
 	tr *timestamp.TimeRange,
 	pruneFn func(suffixes []string) bool,
 ) bool {
+	return l.processCloudGroupWithOutcome(ctx, group, snapshotDir, tr, pruneFn) == cloudGroupSucceeded
+}
+
+func (l *lifecycleService) processCloudGroupWithOutcome(
+	ctx context.Context,
+	group *GroupConfig,
+	snapshotDir string,
+	tr *timestamp.TimeRange,
+	pruneFn func(suffixes []string) bool,
+) cloudGroupOutcome {
 	results, offloadErr := l.offloadGroupToCloudWithResults(ctx, group, snapshotDir, tr)
 	if offloadErr != nil {
 		for _, res := range results {
 			l.logCloudSegmentSummary(group, res, false)
 		}
-		return false
+		if errors.Is(offloadErr, errCloudGroupHalted) {
+			return cloudGroupHalted
+		}
+		return cloudGroupFailed
 	}
 	pruned := false
 	if l.pruneLocalReplicas && len(results) > 0 && pruneFn != nil {
@@ -594,7 +657,7 @@ func (l *lifecycleService) processCloudGroup(
 	for _, res := range results {
 		l.logCloudSegmentSummary(group, res, pruned)
 	}
-	return true
+	return cloudGroupSucceeded
 }
 
 func (l *lifecycleService) offloadGroupToCloud(
@@ -643,8 +706,11 @@ func (l *lifecycleService) offloadGroupToCloudWithResults(
 
 	offloader, err := newCloudOffloader(cloudFS, cloudOffloadConfig{
 		Monitor:            l.cloudMonitor,
+		RecoveryLogger:     l.recoveryLogger(),
 		ScratchDir:         l.lifecycleScratchDir,
 		ProgressDir:        filepath.Dir(l.progressFilePath),
+		ResumeMode:         l.resumeMode,
+		MaxUploadLifetime:  l.maxUploadLifetime,
 		PreUploadCompact:   l.preUploadCompact,
 		PruneLocalReplicas: l.pruneLocalReplicas,
 	})

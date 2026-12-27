@@ -25,6 +25,7 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -41,15 +42,20 @@ import (
 
 // todo: Maybe we can bring in minio, oss
 type s3FS struct {
-	client            *s3.Client
-	transferClient    *transfermanager.Client
-	l                 *logger.Logger
-	bucket            string
-	basePath          string
-	checksumAlgorithm types.ChecksumAlgorithm
-	storageClass      types.StorageClass
-	rateLimitMu       sync.Mutex
-	rateLimited       bool
+	client                *s3.Client
+	transferClient        *transfermanager.Client
+	l                     *logger.Logger
+	now                   func() time.Time
+	bucket                string
+	basePath              string
+	checksumAlgorithm     types.ChecksumAlgorithm
+	storageClass          types.StorageClass
+	cleanupMaxAttempts    int
+	cleanupBaseBackoff    time.Duration
+	cleanupMaxBackoff     time.Duration
+	cleanupSessionTimeout time.Duration
+	rateLimitMu           sync.Mutex
+	rateLimited           bool
 }
 
 var _ remote.StatFS = (*s3FS)(nil)
@@ -82,6 +88,7 @@ func NewFSWithContext(ctx context.Context, path string, userConfig *config2.FsCo
 		client:            client,
 		transferClient:    newTransferClient(client),
 		l:                 logger.GetLogger("remote", "s3"),
+		now:               time.Now,
 		bucket:            bucket,
 		basePath:          basePath,
 		checksumAlgorithm: types.ChecksumAlgorithmCrc32c,
@@ -159,6 +166,25 @@ func (s *s3FS) getFullPath(p string) string {
 		return p
 	}
 	return path.Join(s.basePath, p)
+}
+
+// getPrefixPath resolves a listing/sweep prefix while preserving trailing-slash directory
+// boundaries so prefixes like ".../replicas/node-1/" never match ".../replicas/node-10/",
+// and a non-empty basePath with an empty prefix resolves to "<basePath>/" so "prod" never
+// matches "prod-staging/".
+func (s *s3FS) getPrefixPath(p string) string {
+	trimmed := strings.TrimLeft(p, "/")
+	if trimmed == "" {
+		if s.basePath == "" {
+			return ""
+		}
+		return strings.TrimRight(s.basePath, "/") + "/"
+	}
+	full := s.getFullPath(trimmed)
+	if strings.HasSuffix(p, "/") && !strings.HasSuffix(full, "/") {
+		return full + "/"
+	}
+	return full
 }
 
 func (s *s3FS) logger() *logger.Logger {
@@ -239,13 +265,16 @@ func (s *s3FS) Download(ctx context.Context, path string) (io.ReadCloser, error)
 }
 
 func (s *s3FS) List(ctx context.Context, prefix string) ([]string, error) {
-	fullPrefix := s.getFullPath(prefix)
+	fullPrefix := s.getPrefixPath(prefix)
 	var files []string
 
-	paginator := s3.NewListObjectsV2Paginator(s.client, &s3.ListObjectsV2Input{
+	input := &s3.ListObjectsV2Input{
 		Bucket: aws.String(s.bucket),
-		Prefix: aws.String(fullPrefix),
-	})
+	}
+	if fullPrefix != "" {
+		input.Prefix = aws.String(fullPrefix)
+	}
+	paginator := s3.NewListObjectsV2Paginator(s.client, input)
 
 	for paginator.HasMorePages() {
 		page, err := paginator.NextPage(ctx)

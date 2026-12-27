@@ -44,6 +44,9 @@ func TestCloudOffloadFlagsWithCobra(t *testing.T) {
 		"--lifecycle-prune-local-replicas=false",
 		"--s3-endpoint=http://127.0.0.1:9000",
 		"--s3-use-path-style=true",
+		"--lifecycle-resume-mode=restart",
+		"--lifecycle-orphan-mpu-ttl=48h",
+		"--lifecycle-max-upload-lifetime=4h",
 	}))
 
 	gotIndex, err := cmd.Flags().GetString("cloud-groups-index-path")
@@ -69,6 +72,18 @@ func TestCloudOffloadFlagsWithCobra(t *testing.T) {
 	gotPathStyle, err := cmd.Flags().GetBool("s3-use-path-style")
 	require.NoError(t, err)
 	require.True(t, gotPathStyle)
+
+	gotResumeMode, err := cmd.Flags().GetString("lifecycle-resume-mode")
+	require.NoError(t, err)
+	require.Equal(t, "restart", gotResumeMode)
+
+	gotOrphanTTL, err := cmd.Flags().GetDuration("lifecycle-orphan-mpu-ttl")
+	require.NoError(t, err)
+	require.Equal(t, 48*time.Hour, gotOrphanTTL)
+
+	gotMaxUpload, err := cmd.Flags().GetDuration("lifecycle-max-upload-lifetime")
+	require.NoError(t, err)
+	require.Equal(t, 4*time.Hour, gotMaxUpload)
 }
 
 func TestCloudOffloadFlagValidation(t *testing.T) {
@@ -83,7 +98,50 @@ func TestCloudOffloadFlagValidation(t *testing.T) {
 		svc := newSvc()
 		require.True(t, svc.preUploadCompact)
 		require.True(t, svc.pruneLocalReplicas)
+		require.Equal(t, resumeModeAuto, svc.resumeMode)
+		require.Equal(t, 24*time.Hour, svc.orphanMPUTTL)
+		require.Equal(t, 2*time.Hour, svc.maxUploadLifetime)
 		require.NoError(t, svc.Validate())
+	})
+
+	t.Run("accepts_valid_resume_modes_and_safe_ttl_bounds", func(t *testing.T) {
+		for _, mode := range []string{"auto", "restart", "halt-and-alert"} {
+			svc := newSvc(
+				"--lifecycle-resume-mode="+mode,
+				"--lifecycle-max-upload-lifetime=2h",
+				"--lifecycle-orphan-mpu-ttl=3h1m",
+			)
+			require.NoError(t, svc.Validate(), "mode=%s", mode)
+		}
+	})
+
+	t.Run("rejects_unknown_resume_mode", func(t *testing.T) {
+		svc := newSvc("--lifecycle-resume-mode=bogus")
+		require.ErrorContains(t, svc.Validate(), "invalid lifecycle-resume-mode")
+	})
+
+	t.Run("rejects_non_positive_ttl_and_upload_lifetime", func(t *testing.T) {
+		svc := newSvc("--lifecycle-orphan-mpu-ttl=0s")
+		require.ErrorContains(t, svc.Validate(), "lifecycle-orphan-mpu-ttl must be positive")
+
+		svc = newSvc("--lifecycle-orphan-mpu-ttl=-1h")
+		require.ErrorContains(t, svc.Validate(), "lifecycle-orphan-mpu-ttl must be positive")
+
+		svc = newSvc("--lifecycle-max-upload-lifetime=0s")
+		require.ErrorContains(t, svc.Validate(), "lifecycle-max-upload-lifetime must be positive")
+
+		svc = newSvc("--lifecycle-max-upload-lifetime=-5m")
+		require.ErrorContains(t, svc.Validate(), "lifecycle-max-upload-lifetime must be positive")
+	})
+
+	t.Run("rejects_unsafe_orphan_mpu_ttl_within_lifetime_plus_safety_margin", func(t *testing.T) {
+		// Equal to maxUploadLifetime (2h) + safetyMargin (1h) = 3h must fail (must strictly exceed).
+		svc := newSvc("--lifecycle-max-upload-lifetime=2h", "--lifecycle-orphan-mpu-ttl=3h")
+		require.ErrorContains(t, svc.Validate(), "must strictly exceed")
+
+		// Strictly less than maxUploadLifetime + safetyMargin must fail.
+		svc = newSvc("--lifecycle-max-upload-lifetime=2h", "--lifecycle-orphan-mpu-ttl=2h30m")
+		require.ErrorContains(t, svc.Validate(), "must strictly exceed")
 	})
 
 	t.Run("rejects_directory_as_index_path", func(t *testing.T) {

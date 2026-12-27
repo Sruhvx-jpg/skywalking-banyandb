@@ -137,6 +137,10 @@ func (p *s3FaultProxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		DecodedBodyLen: decodedPayloadLen(r.Header, int64(len(rawBody))),
 	}
 
+	if action.beforeForward != nil {
+		action.beforeForward(r, rawBody)
+	}
+
 	if action.shortCircuitStatus != 0 {
 		rec.StatusCode = action.shortCircuitStatus
 		p.appendRequest(rec)
@@ -144,10 +148,6 @@ func (p *s3FaultProxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(action.shortCircuitStatus)
 		_, _ = io.WriteString(w, action.shortCircuitBody)
 		return
-	}
-
-	if action.beforeForward != nil {
-		action.beforeForward(r, rawBody)
 	}
 
 	if action.corruptBody {

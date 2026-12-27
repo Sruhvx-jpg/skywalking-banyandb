@@ -108,7 +108,8 @@ func RootCmdFlags(command *cobra.Command) {
 
 	command.AddCommand(newGroupCmd(), newUseCmd(), newStreamCmd(), newMeasureCmd(), newTopnCmd(),
 		newIndexRuleCmd(), newIndexRuleBindingCmd(), newPropertyCmd(), newTraceCmd(), newQueryCmd(),
-		newHealthCheckCmd(), newAnalyzeCmd(), newAgentCmd(), newAgentToolBridgeCmd(), newDataCmd())
+		newHealthCheckCmd(), newAnalyzeCmd(), newAgentCmd(), newAgentToolBridgeCmd(), newDataCmd(),
+		newLifecycleCmd())
 	activeRoot = command
 }
 
@@ -162,7 +163,7 @@ func bindEnvAndFlags() {
 func initConfig() {
 	snapshotExplicitRootFlags(activeRoot, activeRootArgs())
 	command, _, findErr := activeRoot.Find(activeRootArgs())
-	if findErr == nil && command.Name() == "agent-tool-bridge" {
+	if findErr == nil && (command.Name() == "agent-tool-bridge" || isLifecycleCommand(command)) {
 		return
 	}
 	// The data commands take their settings from flags, plan.yaml and BYDBCTL_* only: they

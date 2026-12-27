@@ -84,6 +84,48 @@ func isPreconditionFailed(err error) bool {
 	return apiErr.ErrorCode() == "PreconditionFailed"
 }
 
+func isNoSuchUpload(err error) bool {
+	if err == nil {
+		return false
+	}
+
+	var apiErr smithy.APIError
+	if errors.As(err, &apiErr) {
+		switch apiErr.ErrorCode() {
+		case "NoSuchUpload":
+			return true
+		case "", "NotFound":
+			// Fall through to HTTP status check when XML error code is absent or generic.
+		default:
+			return false
+		}
+	}
+
+	return httpStatusCode(err) == http.StatusNotFound
+}
+
+func isAccessDenied(err error) bool {
+	if err == nil {
+		return false
+	}
+
+	if httpStatusCode(err) == http.StatusForbidden {
+		return true
+	}
+
+	var apiErr smithy.APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+
+	switch apiErr.ErrorCode() {
+	case "AccessDenied", "AccessDeniedException", "Forbidden":
+		return true
+	default:
+		return false
+	}
+}
+
 func httpStatusCode(err error) int {
 	var respErr *smithyhttp.ResponseError
 	if errors.As(err, &respErr) {

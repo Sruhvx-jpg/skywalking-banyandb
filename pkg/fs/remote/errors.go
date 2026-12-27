@@ -28,4 +28,6 @@ const (
 	ErrAlreadyExists Error = "cloud object already exists"
 	// ErrQuotaExceeded is returned when cloud storage rejects a write due to full quota or disk.
 	ErrQuotaExceeded Error = "cloud storage quota exceeded"
+	// ErrCleanupPermissionDenied is returned when IAM permissions prevent listing, aborting, or verifying incomplete multipart uploads.
+	ErrCleanupPermissionDenied Error = "cloud incomplete upload cleanup permission denied"
 )

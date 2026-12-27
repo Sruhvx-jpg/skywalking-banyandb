@@ -20,6 +20,7 @@ package remote
 import (
 	"context"
 	"io"
+	"time"
 )
 
 // ObjectInfo holds cloud object metadata returned without downloading the object body.
@@ -40,4 +41,23 @@ type StatFS interface {
 type ConditionalUploader interface {
 	FS
 	UploadIfNotExists(ctx context.Context, path string, data io.Reader) error
+}
+
+// IncompleteUploadCleaner aborts abandoned multipart uploads older than olderThan under prefix.
+// Implemented only by backends that retain uncommitted multipart uploads indefinitely (e.g. s3FS).
+type IncompleteUploadCleaner interface {
+	FS
+	AbortIncompleteUploads(ctx context.Context, prefix string, olderThan time.Duration) error
+}
+
+// IncompleteUploadCleanupStats reports per-sweep multipart upload cleanup outcomes.
+type IncompleteUploadCleanupStats struct {
+	Aborted int
+	Failed  int
+}
+
+// IncompleteUploadStatsCleaner extends IncompleteUploadCleaner with per-sweep abort/failure counts.
+type IncompleteUploadStatsCleaner interface {
+	IncompleteUploadCleaner
+	AbortIncompleteUploadsWithStats(ctx context.Context, prefix string, olderThan time.Duration) (IncompleteUploadCleanupStats, error)
 }

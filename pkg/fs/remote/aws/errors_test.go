@@ -117,6 +117,58 @@ func TestWrapS3Error(t *testing.T) {
 	}
 }
 
+func TestIsNoSuchUploadAndAccessDenied(t *testing.T) {
+	httpErr := func(status int, inner error) error {
+		return &smithyhttp.ResponseError{
+			Response: &smithyhttp.Response{Response: &http.Response{StatusCode: status}},
+			Err:      inner,
+		}
+	}
+
+	noSuchUploadCases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "nil", err: nil, want: false},
+		{name: "plain_error", err: errors.New("boom"), want: false},
+		{name: "api_no_such_upload", err: &smithy.GenericAPIError{Code: "NoSuchUpload"}, want: true},
+		{name: "http_404_no_such_upload", err: httpErr(http.StatusNotFound, &smithy.GenericAPIError{Code: "NoSuchUpload"}), want: true},
+		{name: "http_404_bare", err: httpErr(http.StatusNotFound, errors.New("not found")), want: true},
+		{name: "http_404_not_found_code", err: httpErr(http.StatusNotFound, &smithy.GenericAPIError{Code: "NotFound"}), want: true},
+		{name: "http_404_no_such_bucket", err: httpErr(http.StatusNotFound, &smithy.GenericAPIError{Code: "NoSuchBucket"}), want: false},
+		{name: "http_403_access_denied", err: httpErr(http.StatusForbidden, &smithy.GenericAPIError{Code: "AccessDenied"}), want: false},
+	}
+	for _, tc := range noSuchUploadCases {
+		t.Run("no_such_upload/"+tc.name, func(t *testing.T) {
+			if got := isNoSuchUpload(tc.err); got != tc.want {
+				t.Fatalf("isNoSuchUpload(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+
+	accessDeniedCases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "nil", err: nil, want: false},
+		{name: "plain_error", err: errors.New("boom"), want: false},
+		{name: "http_403_bare", err: httpErr(http.StatusForbidden, errors.New("forbidden")), want: true},
+		{name: "api_access_denied", err: &smithy.GenericAPIError{Code: "AccessDenied"}, want: true},
+		{name: "api_access_denied_exception", err: &smithy.GenericAPIError{Code: "AccessDeniedException"}, want: true},
+		{name: "api_forbidden", err: &smithy.GenericAPIError{Code: "Forbidden"}, want: true},
+		{name: "http_404", err: httpErr(http.StatusNotFound, &smithy.GenericAPIError{Code: "NoSuchUpload"}), want: false},
+	}
+	for _, tc := range accessDeniedCases {
+		t.Run("access_denied/"+tc.name, func(t *testing.T) {
+			if got := isAccessDenied(tc.err); got != tc.want {
+				t.Fatalf("isAccessDenied(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
 type s3LogRecord struct {
 	fields map[string]any
 	module string

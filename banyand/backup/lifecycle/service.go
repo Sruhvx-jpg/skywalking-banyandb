@@ -93,68 +93,76 @@ const (
 type lifecycleService struct {
 	databasev1.UnimplementedClusterStateServiceServer
 	databasev1.UnimplementedNodeQueryServiceServer
-	pm                   protector.Memory
-	omr                  observability.MetricsRegistry
-	metricsClient        queue.Client
-	cyclesTotal          meter.Counter
-	lastRunTimestamp     meter.Gauge
-	lastRunSuccess       meter.Gauge
-	metadata             metadata.Repo
-	l                    *logger.Logger
-	cloudL               *logger.Logger
-	clusterStateMgr      *clusterStateManager
-	stopMetricsKeeper    func()
-	sch                  *timestamp.Scheduler
-	stopCh               chan struct{}
-	clientCloser         context.CancelFunc
-	runCancel            context.CancelFunc
-	currentNode          *databasev1.Node
-	tlsReloader          *pkgtls.Reloader
-	httpSrv              *http.Server
-	grpcServer           *grpclib.Server
-	gRPCAddr             string
-	schedule             string
-	emittedLastRunRole   string
-	emittedLastRunNode   string
-	emittedLastRunGroup  string
-	lifecycleCertFile    string
-	lastRunTier          string
-	lastRunRole          string
-	lastRunNode          string
-	lifecycleHost        string
-	lifecycleHTTPAddr    string
-	streamRoot           string
-	traceRoot            string
-	progressFilePath     string
-	reportDir            string
-	emittedLastRunTier   string
-	cert                 string
-	lastRunGroup         string
-	lifecycleKeyFile     string
-	lifecycleGRPCAddr    string
-	measureRoot          string
-	orphanPolicyStr      string
-	orphanArchiveSubdir  string
-	cloudGroupsIndexPath string
-	lifecycleScratchDir  string
-	s3Endpoint           string
-	cloudFSFactory       func(ctx context.Context, cs *commonv1.CloudStorage) (remote.FS, error)
-	cloudMonitor         *cloudTransferMonitor
-	diskWatermarks       *storage.DiskWatermarks
-	orphanCfg            orphanConfig
-	localNodeMD          schema.Metadata
-	samplingHost         samplingHostConfig
-	maxExecutionTimes    int
-	chunkSize            run.Bytes
-	lifecycleGRPCPort    uint32
-	lifecycleHTTPPort    uint32
-	emittedLastRunSet    bool
-	enableTLS            bool
-	insecure             bool
-	lifecycleTLS         bool
-	preUploadCompact     bool
-	pruneLocalReplicas   bool
-	s3UsePathStyle       bool
+	pm                      protector.Memory
+	omr                     observability.MetricsRegistry
+	metricsClient           queue.Client
+	cyclesTotal             meter.Counter
+	lastRunTimestamp        meter.Gauge
+	lastRunSuccess          meter.Gauge
+	metadata                metadata.Repo
+	l                       *logger.Logger
+	cloudL                  *logger.Logger
+	recoveryL               *logger.Logger
+	clusterStateMgr         *clusterStateManager
+	stopMetricsKeeper       func()
+	sch                     *timestamp.Scheduler
+	stopCh                  chan struct{}
+	clientCloser            context.CancelFunc
+	runCancel               context.CancelFunc
+	orphanSweepCancel       context.CancelFunc
+	currentNode             *databasev1.Node
+	tlsReloader             *pkgtls.Reloader
+	httpSrv                 *http.Server
+	grpcServer              *grpclib.Server
+	gRPCAddr                string
+	schedule                string
+	emittedLastRunRole      string
+	emittedLastRunNode      string
+	emittedLastRunGroup     string
+	lifecycleCertFile       string
+	lastRunTier             string
+	lastRunRole             string
+	lastRunNode             string
+	lifecycleHost           string
+	lifecycleHTTPAddr       string
+	streamRoot              string
+	traceRoot               string
+	progressFilePath        string
+	reportDir               string
+	emittedLastRunTier      string
+	cert                    string
+	lastRunGroup            string
+	lifecycleKeyFile        string
+	lifecycleGRPCAddr       string
+	measureRoot             string
+	orphanPolicyStr         string
+	orphanArchiveSubdir     string
+	cloudGroupsIndexPath    string
+	lifecycleScratchDir     string
+	s3Endpoint              string
+	resumeMode              string
+	cloudFSFactory          func(ctx context.Context, cs *commonv1.CloudStorage) (remote.FS, error)
+	cloudMonitor            *cloudTransferMonitor
+	diskWatermarks          *storage.DiskWatermarks
+	lastOrphanSweepAt       time.Time
+	orphanCfg               orphanConfig
+	localNodeMD             schema.Metadata
+	samplingHost            samplingHostConfig
+	orphanMPUTTL            time.Duration
+	maxUploadLifetime       time.Duration
+	maxExecutionTimes       int
+	chunkSize               run.Bytes
+	lastOrphanSweepMu       sync.Mutex
+	lifecycleGRPCPort       uint32
+	lifecycleHTTPPort       uint32
+	emittedLastRunSet       bool
+	enableTLS               bool
+	insecure                bool
+	lifecycleTLS            bool
+	preUploadCompact        bool
+	pruneLocalReplicas      bool
+	s3UsePathStyle          bool
+	cloudRecoveryFlagsBound bool
 }
 
 // NewService creates a new lifecycle service. metricsRegistry replaces the
@@ -237,6 +245,10 @@ func (l *lifecycleService) FlagSet() *run.FlagSet {
 	flagS.BoolVar(&l.pruneLocalReplicas, "lifecycle-prune-local-replicas", true, "Prune local sealed segments after cloud manifest commit")
 	flagS.StringVar(&l.s3Endpoint, "s3-endpoint", "", "Custom S3-compatible endpoint URL")
 	flagS.BoolVar(&l.s3UsePathStyle, "s3-use-path-style", false, "Use path-style addressing for S3-compatible endpoints")
+	flagS.StringVar(&l.resumeMode, "lifecycle-resume-mode", defaultResumeMode, "Crash recovery mode for interrupted cloud offloads: auto|restart|halt-and-alert")
+	flagS.DurationVar(&l.orphanMPUTTL, "lifecycle-orphan-mpu-ttl", defaultOrphanMPUTTL, "Age threshold before scheduled cleanup aborts incomplete cloud multipart uploads")
+	flagS.DurationVar(&l.maxUploadLifetime, "lifecycle-max-upload-lifetime", defaultMaxUploadLifetime, "Maximum allowed duration for a single cloud object upload")
+	l.cloudRecoveryFlagsBound = true
 
 	// Lifecycle server flags
 	flagS.BoolVar(&l.lifecycleTLS, "lifecycle-tls", false, "connection uses TLS if true, else plain TCP")
@@ -309,6 +321,17 @@ func (l *lifecycleService) Validate() error {
 			return fmt.Errorf("lifecycle-scratch-dir must be a directory, got file %q", l.lifecycleScratchDir)
 		}
 	}
+	if !l.cloudRecoveryFlagsBound && l.resumeMode == "" && l.orphanMPUTTL == 0 && l.maxUploadLifetime == 0 {
+		l.resumeMode = defaultResumeMode
+		l.orphanMPUTTL = defaultOrphanMPUTTL
+		l.maxUploadLifetime = defaultMaxUploadLifetime
+	}
+	if err := validateResumeMode(l.resumeMode); err != nil {
+		return err
+	}
+	if err := validateOrphanMPUBounds(l.orphanMPUTTL, l.maxUploadLifetime); err != nil {
+		return err
+	}
 	// rootDir is resolved per-catalog (under each catalog's root path) via
 	// orphanConfigFor; here we only fix the policy.
 	l.orphanCfg = orphanConfig{policy: policy}
@@ -325,7 +348,9 @@ func (l *lifecycleService) orphanConfigFor(catalogRoot string) orphanConfig {
 func (l *lifecycleService) PreRun(_ context.Context) error {
 	l.l = logger.GetLogger("lifecycle")
 	l.cloudL = l.l.Named("cloud-offload")
+	l.recoveryL = l.l.Named("cloud-recovery")
 	l.diskWatermarks = storage.NewDiskWatermarks()
+	cleanStaleCloudCompactScratchDirs(l.lifecycleScratchDir, l.recoveryL)
 
 	// Safe to call With() here: the metrics registry is registered earlier in the
 	// group, so its PreRun (which builds the provider) has already run.
@@ -371,6 +396,10 @@ func (l *lifecycleService) GracefulStop() {
 
 	if l.runCancel != nil {
 		l.runCancel()
+	}
+
+	if l.orphanSweepCancel != nil {
+		l.orphanSweepCancel()
 	}
 
 	if l.clientCloser != nil {
@@ -438,6 +467,7 @@ func (l *lifecycleService) startMetricsNodeKeeper() {
 func (l *lifecycleService) Serve() run.StopNotify {
 	l.l = logger.GetLogger("lifecycle")
 	l.cloudL = l.l.Named("cloud-offload")
+	l.recoveryL = l.l.Named("cloud-recovery")
 	l.stopCh = make(chan struct{})
 
 	// Register the co-located data node for native metrics and keep it active.
@@ -490,6 +520,27 @@ func (l *lifecycleService) Serve() run.StopNotify {
 		close(done)
 		return done
 	}
+
+	// Start startup + 24h periodic orphan MPU garbage collector for scheduled mode.
+	sweepCtx, sweepCancel := context.WithCancel(context.Background())
+	l.orphanSweepCancel = sweepCancel
+	run.Go(sweepCtx, "backup.lifecycle.orphan-mpu-sweeper", l.l, func(ctx context.Context) {
+		l.runScheduledOrphanSweepTick(ctx)
+		ticker := time.NewTicker(defaultOrphanMPUSweepInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-done:
+				return
+			case <-l.stopCh:
+				return
+			case <-ticker.C:
+				l.runScheduledOrphanSweepTick(ctx)
+			}
+		}
+	})
 
 	// Wait for either migration completion or server stop
 	run.Go(context.Background(), "backup.lifecycle.stop-watcher", l.l, func(_ context.Context) {
@@ -662,6 +713,7 @@ func (l *lifecycleService) action(ctx context.Context) (err error) {
 		return err
 	}
 	_ = l.loadCloudGroupsIndex(ctx)
+	l.maybeRunOrphanMPUSweep(ctx, groups)
 
 	for index, group := range groups {
 		if pinned := recoveredGroups[group.Metadata.Name]; pinned != nil {
@@ -720,6 +772,7 @@ func (l *lifecycleService) action(ctx context.Context) (err error) {
 	nodes = l.waitForCoLocatedNode(ctx, nodes)
 	labels := common.ParseNodeFlags()
 
+	haltedCloudGroups := make(map[string]bool)
 	for _, g := range groups {
 		switch g.Catalog {
 		case commonv1.Catalog_CATALOG_STREAM:
@@ -728,34 +781,60 @@ func (l *lifecycleService) action(ctx context.Context) (err error) {
 				progress.MarkGroupCompleted(g.Metadata.Name)
 				continue
 			}
-			l.processStreamGroup(ctx, g, streamDir, nodes, labels, progress)
+			if l.processStreamGroup(ctx, g, streamDir, nodes, labels, progress) {
+				haltedCloudGroups[g.Metadata.Name] = true
+			}
 		case commonv1.Catalog_CATALOG_MEASURE:
 			if measureDir == "" {
 				l.l.Warn().Msgf("measure snapshot directory is not available, skipping group: %s", g.Metadata.Name)
 				progress.MarkGroupCompleted(g.Metadata.Name)
 				continue
 			}
-			l.processMeasureGroup(ctx, g, measureDir, nodes, labels, progress)
+			if l.processMeasureGroup(ctx, g, measureDir, nodes, labels, progress) {
+				haltedCloudGroups[g.Metadata.Name] = true
+			}
 		case commonv1.Catalog_CATALOG_TRACE:
 			if traceDir == "" {
 				l.l.Warn().Msgf("trace snapshot directory is not available, skipping group: %s", g.Metadata.Name)
 				progress.MarkGroupCompleted(g.Metadata.Name)
 				continue
 			}
-			l.processTraceGroup(ctx, g, traceDir, nodes, labels, progress)
+			if l.processTraceGroup(ctx, g, traceDir, nodes, labels, progress) {
+				haltedCloudGroups[g.Metadata.Name] = true
+			}
 		default:
 			l.l.Info().Msgf("group catalog: %s doesn't support lifecycle management", g.Catalog)
 		}
 		progress.Save(l.progressFilePath, l.l)
 	}
 
-	// Only remove progress file if ALL groups are fully completed
+	// Only retain legacy progress.json for non-halted incomplete groups.
+	// Halted cloud groups persist their durable state in cloud_offload_progress.json;
+	// retaining legacy progress.json for them would freeze Snapshot*Dir and CompletedGroups
+	// and starve healthy groups on subsequent cycles.
 	notCompleteGroups := progress.AllGroupsNotFullyCompleted(groups)
-	if len(notCompleteGroups) == 0 {
+	retryableIncomplete := make([]string, 0, len(notCompleteGroups))
+	for _, name := range notCompleteGroups {
+		if haltedCloudGroups[name] {
+			continue
+		}
+		retryableIncomplete = append(retryableIncomplete, name)
+	}
+	if len(retryableIncomplete) == 0 {
 		progress.Remove(l.progressFilePath, l.l)
-		l.l.Info().Msg("lifecycle migration completed successfully")
+		if len(haltedCloudGroups) == 0 {
+			l.l.Info().Msg("lifecycle migration completed successfully")
+			l.generateReport(progress)
+			return nil
+		}
+		haltedNames := make([]string, 0, len(haltedCloudGroups))
+		for name := range haltedCloudGroups {
+			haltedNames = append(haltedNames, name)
+		}
+		sort.Strings(haltedNames)
+		l.l.Warn().Strs("halted_groups", haltedNames).Msg("lifecycle migration completed with halted cloud groups; cleared legacy progress so healthy groups continue")
 		l.generateReport(progress)
-		return nil
+		return fmt.Errorf("%w: %v", errCloudGroupHalted, haltedNames)
 	}
 	// Partial-failure path: also emit a report so operators can inspect
 	// errors.* and per-resource completion_rate without parsing raw
@@ -1270,11 +1349,11 @@ func (l *lifecycleService) getGroupsToProcess(ctx context.Context, progress *Pro
 
 func (l *lifecycleService) processStreamGroup(ctx context.Context, g *commonv1.Group,
 	streamDir string, nodes []*databasev1.Node, labels map[string]string, progress *Progress,
-) {
+) bool {
 	group, senderNode, senderRole, senderTier, err := parseGroup(g, l.gRPCAddr, labels, nodes, l.l, l.metadata, l.clusterStateMgr, l.omr)
 	if err != nil {
 		l.l.Error().Err(err).Msgf("failed to parse group %s", g.Metadata.Name)
-		return
+		return false
 	}
 	l.recordCycleGroup(g.Metadata.Name, senderNode, senderRole, senderTier)
 	defer group.Close()
@@ -1282,29 +1361,33 @@ func (l *lifecycleService) processStreamGroup(ctx context.Context, g *commonv1.G
 	if tr.Start.IsZero() && tr.End.IsZero() {
 		l.l.Info().Msgf("no removal segments time range for group %s, skipping stream migration", g.Metadata.Name)
 		progress.MarkGroupCompleted(g.Metadata.Name)
-		return
+		return false
 	}
 
 	if group.CloudStorage != nil {
-		ok := l.processCloudGroup(ctx, group, streamDir, tr, func(suffixes []string) bool {
+		outcome := l.processCloudGroupWithOutcome(ctx, group, streamDir, tr, func(suffixes []string) bool {
 			return l.deleteExpiredStreamSegments(ctx, g, suffixes, progress)
 		})
-		if !ok {
-			return
+		if outcome == cloudGroupHalted {
+			return true
+		}
+		if outcome != cloudGroupSucceeded {
+			return false
 		}
 		progress.MarkGroupCompleted(g.Metadata.Name)
-		return
+		return false
 	}
 
 	segmentSuffixes, err := l.processStreamGroupFileBased(ctx, group, streamDir, tr, progress)
 	if err != nil {
 		l.l.Error().Err(err).Msgf("failed to migrate stream group %s using file-based approach", g.Metadata.Name)
-		return
+		return false
 	}
 
 	l.l.Info().Msgf("deleting expired stream segments for group: %s, time range: %s", g.Metadata.Name, tr.String())
 	l.deleteExpiredStreamSegments(ctx, g, segmentSuffixes, progress)
 	progress.MarkGroupCompleted(g.Metadata.Name)
+	return false
 }
 
 // processStreamGroupFileBased uses file-based migration instead of element-based queries.
@@ -1402,11 +1485,11 @@ func (l *lifecycleService) deleteExpiredStreamSegments(ctx context.Context, g *c
 
 func (l *lifecycleService) processMeasureGroup(ctx context.Context, g *commonv1.Group, measureDir string,
 	nodes []*databasev1.Node, labels map[string]string, progress *Progress,
-) {
+) bool {
 	group, senderNode, senderRole, senderTier, err := parseGroup(g, l.gRPCAddr, labels, nodes, l.l, l.metadata, l.clusterStateMgr, l.omr)
 	if err != nil {
 		l.l.Error().Err(err).Msgf("failed to parse group %s", g.Metadata.Name)
-		return
+		return false
 	}
 	l.recordCycleGroup(g.Metadata.Name, senderNode, senderRole, senderTier)
 	defer group.Close()
@@ -1416,32 +1499,36 @@ func (l *lifecycleService) processMeasureGroup(ctx context.Context, g *commonv1.
 		l.l.Info().Msgf("no removal segments time range for group %s, skipping measure migration", g.Metadata.Name)
 		progress.MarkGroupCompleted(g.Metadata.Name)
 		progress.Save(l.progressFilePath, l.l)
-		return
+		return false
 	}
 
 	if group.CloudStorage != nil {
-		ok := l.processCloudGroup(ctx, group, measureDir, tr, func(suffixes []string) bool {
+		outcome := l.processCloudGroupWithOutcome(ctx, group, measureDir, tr, func(suffixes []string) bool {
 			return l.deleteExpiredMeasureSegments(ctx, g, suffixes, progress)
 		})
-		if !ok {
-			return
+		if outcome == cloudGroupHalted {
+			return true
+		}
+		if outcome != cloudGroupSucceeded {
+			return false
 		}
 		progress.MarkGroupCompleted(g.Metadata.Name)
 		progress.Save(l.progressFilePath, l.l)
-		return
+		return false
 	}
 
 	// Try file-based migration first
 	segmentSuffixes, err := l.processMeasureGroupFileBased(ctx, group, measureDir, tr, progress)
 	if err != nil {
 		l.l.Error().Err(err).Msgf("failed to migrate measure group %s using file-based approach", g.Metadata.Name)
-		return
+		return false
 	}
 
 	l.l.Info().Msgf("deleting expired measure segments for group: %s", g.Metadata.Name)
 	l.deleteExpiredMeasureSegments(ctx, g, segmentSuffixes, progress)
 	progress.MarkGroupCompleted(g.Metadata.Name)
 	progress.Save(l.progressFilePath, l.l)
+	return false
 }
 
 // processMeasureGroupFileBased uses file-based migration instead of query-based migration.
@@ -1523,11 +1610,11 @@ func (l *lifecycleService) deleteExpiredTraceSegments(ctx context.Context, g *co
 
 func (l *lifecycleService) processTraceGroup(ctx context.Context, g *commonv1.Group, traceDir string,
 	nodes []*databasev1.Node, labels map[string]string, progress *Progress,
-) {
+) bool {
 	group, senderNode, senderRole, senderTier, err := parseGroup(g, l.gRPCAddr, labels, nodes, l.l, l.metadata, l.clusterStateMgr, l.omr)
 	if err != nil {
 		l.l.Error().Err(err).Msgf("failed to parse group %s", g.Metadata.Name)
-		return
+		return false
 	}
 	group.LegacyTraceReplay = progress.legacyTraceSnapshot && !progress.samplingOwnedGroups[g.Metadata.Name]
 	group.SamplingHost = l.samplingHost
@@ -1541,26 +1628,29 @@ func (l *lifecycleService) processTraceGroup(ctx context.Context, g *commonv1.Gr
 		l.l.Info().Msgf("no removal segments time range for group %s, skipping trace migration", g.Metadata.Name)
 		progress.MarkGroupCompleted(g.Metadata.Name)
 		progress.Save(l.progressFilePath, l.l)
-		return
+		return false
 	}
 
 	if group.CloudStorage != nil {
-		ok := l.processCloudGroup(ctx, group, traceDir, tr, func(suffixes []string) bool {
+		outcome := l.processCloudGroupWithOutcome(ctx, group, traceDir, tr, func(suffixes []string) bool {
 			return l.deleteExpiredTraceSegments(ctx, g, suffixes, progress)
 		})
-		if !ok {
-			return
+		if outcome == cloudGroupHalted {
+			return true
+		}
+		if outcome != cloudGroupSucceeded {
+			return false
 		}
 		progress.MarkGroupCompleted(g.Metadata.Name)
 		progress.Save(l.progressFilePath, l.l)
-		return
+		return false
 	}
 
 	// Try file-based migration first
 	segmentSuffixes, err := l.processTraceGroupFileBased(ctx, group, traceDir, tr, progress)
 	if err != nil {
 		l.l.Error().Err(err).Msgf("failed to migrate trace group %s using file-based approach", g.Metadata.Name)
-		return
+		return false
 	}
 
 	l.l.Info().Msgf("deleting expired trace segments for group: %s", g.Metadata.Name)
@@ -1569,20 +1659,21 @@ func (l *lifecycleService) processTraceGroup(ctx context.Context, g *commonv1.Gr
 		artifactGroup := filepath.Join(group.SamplingHost.ArtifactRoot, g.Metadata.Name)
 		if _, artifactErr := os.Stat(artifactGroup); artifactErr == nil {
 			if !progress.IsTraceGroupDeleted(g.Metadata.Name) {
-				return
+				return false
 			}
 			if cleanupErr := os.RemoveAll(artifactGroup); cleanupErr != nil {
 				l.l.Error().Err(cleanupErr).Msg("sampling artifact cleanup failed")
-				return
+				return false
 			}
 			if cleanupErr := syncSamplingDirectory(group.SamplingHost.ArtifactRoot); cleanupErr != nil {
 				l.l.Error().Err(cleanupErr).Msg("sampling cleanup durability failed")
-				return
+				return false
 			}
 		}
 	}
 	progress.MarkGroupCompleted(g.Metadata.Name)
 	progress.Save(l.progressFilePath, l.l)
+	return false
 }
 
 func (l *lifecycleService) processTraceGroupFileBased(ctx context.Context, g *GroupConfig, traceDir string,
