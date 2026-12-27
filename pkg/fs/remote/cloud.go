@@ -36,11 +36,23 @@ type StatFS interface {
 	Stat(ctx context.Context, path string) (ObjectInfo, error)
 }
 
+// RangeReaderFS streams a byte range [offset, offset+length) from a cloud object without downloading the full object.
+type RangeReaderFS interface {
+	FS
+	DownloadRange(ctx context.Context, path string, offset, length int64) (io.ReadCloser, error)
+}
+
 // ConditionalUploader writes an object to cloud storage only if no object exists at path yet.
 // Used for immutable .snp manifests so a collision fails with ErrAlreadyExists instead of overwriting.
 type ConditionalUploader interface {
 	FS
 	UploadIfNotExists(ctx context.Context, path string, data io.Reader) error
+}
+
+// ConditionalUpdater writes an object only if its current remote ETag matches expectedETag (If-Match CAS).
+type ConditionalUpdater interface {
+	FS
+	UploadIfMatch(ctx context.Context, path string, data io.Reader, expectedETag string) (ObjectInfo, error)
 }
 
 // IncompleteUploadCleaner aborts abandoned multipart uploads older than olderThan under prefix.

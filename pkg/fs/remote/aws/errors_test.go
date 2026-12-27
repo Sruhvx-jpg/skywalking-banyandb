@@ -107,13 +107,69 @@ func TestWrapS3Error(t *testing.T) {
 		Response: &smithyhttp.Response{Response: &http.Response{StatusCode: http.StatusPreconditionFailed}},
 		Err:      &smithy.GenericAPIError{Code: "PreconditionFailed"},
 	}
-	if got := wrapS3Error(precondErr); !errors.Is(got, remote.ErrAlreadyExists) {
-		t.Fatalf("wrapS3Error(412) = %v, want remote.ErrAlreadyExists", got)
+	if got := wrapS3Error(precondErr); !errors.Is(got, remote.ErrAlreadyExists) || errors.Is(got, remote.ErrPreconditionFailed) {
+		t.Fatalf("wrapS3Error(412) = %v, want remote.ErrAlreadyExists and not ErrPreconditionFailed", got)
+	}
+
+	rangeErr := &smithyhttp.ResponseError{
+		Response: &smithyhttp.Response{Response: &http.Response{StatusCode: http.StatusRequestedRangeNotSatisfiable}},
+		Err:      &smithy.GenericAPIError{Code: "InvalidRange"},
+	}
+	if got := wrapS3Error(rangeErr); !errors.Is(got, remote.ErrInvalidRange) {
+		t.Fatalf("wrapS3Error(416) = %v, want remote.ErrInvalidRange", got)
 	}
 
 	otherErr := &smithy.GenericAPIError{Code: "AccessDenied"}
-	if got := wrapS3Error(otherErr); !errors.Is(got, otherErr) || errors.Is(got, remote.ErrQuotaExceeded) || errors.Is(got, remote.ErrAlreadyExists) {
+	if got := wrapS3Error(otherErr); !errors.Is(got, otherErr) || errors.Is(got, remote.ErrQuotaExceeded) || errors.Is(got, remote.ErrAlreadyExists) || errors.Is(got, remote.ErrInvalidRange) {
 		t.Fatalf("wrapS3Error(AccessDenied) = %v, want original unwrapped error", got)
+	}
+}
+
+func TestIsInvalidRangeAndWrapCASUpdateError(t *testing.T) {
+	httpErr := func(status int, inner error) error {
+		return &smithyhttp.ResponseError{
+			Response: &smithyhttp.Response{Response: &http.Response{StatusCode: status}},
+			Err:      inner,
+		}
+	}
+
+	rangeCases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "nil", err: nil, want: false},
+		{name: "plain_error", err: errors.New("boom"), want: false},
+		{name: "http_416_bare", err: httpErr(http.StatusRequestedRangeNotSatisfiable, errors.New("bad range")), want: true},
+		{name: "api_invalid_range", err: &smithy.GenericAPIError{Code: "InvalidRange"}, want: true},
+		{name: "http_404", err: httpErr(http.StatusNotFound, &smithy.GenericAPIError{Code: "NoSuchKey"}), want: false},
+	}
+	for _, tc := range rangeCases {
+		t.Run("isInvalidRange/"+tc.name, func(t *testing.T) {
+			if got := isInvalidRange(tc.err); got != tc.want {
+				t.Fatalf("isInvalidRange(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+
+	if err := wrapCASUpdateError(nil); err != nil {
+		t.Fatalf("wrapCASUpdateError(nil) = %v, want nil", err)
+	}
+	precondErr := httpErr(http.StatusPreconditionFailed, &smithy.GenericAPIError{Code: "PreconditionFailed"})
+	if got := wrapCASUpdateError(precondErr); !errors.Is(got, remote.ErrPreconditionFailed) || errors.Is(got, remote.ErrAlreadyExists) {
+		t.Fatalf("wrapCASUpdateError(412) = %v, want ErrPreconditionFailed and not ErrAlreadyExists", got)
+	}
+	quotaErr := httpErr(http.StatusInsufficientStorage, &smithy.GenericAPIError{Code: "XMinioStorageFull"})
+	if got := wrapCASUpdateError(quotaErr); !errors.Is(got, remote.ErrQuotaExceeded) {
+		t.Fatalf("wrapCASUpdateError(507) = %v, want ErrQuotaExceeded", got)
+	}
+	rangeErr := httpErr(http.StatusRequestedRangeNotSatisfiable, &smithy.GenericAPIError{Code: "InvalidRange"})
+	if got := wrapCASUpdateError(rangeErr); !errors.Is(got, remote.ErrInvalidRange) {
+		t.Fatalf("wrapCASUpdateError(416) = %v, want ErrInvalidRange", got)
+	}
+	otherErr := &smithy.GenericAPIError{Code: "AccessDenied"}
+	if got := wrapCASUpdateError(otherErr); !errors.Is(got, otherErr) || errors.Is(got, remote.ErrPreconditionFailed) {
+		t.Fatalf("wrapCASUpdateError(AccessDenied) = %v, want original unwrapped error", got)
 	}
 }
 
@@ -260,11 +316,11 @@ func TestS3FSCruiseLogging(t *testing.T) {
 		t.Fatalf("unexpected rate-limit log fields: %+v", records[1].fields)
 	}
 
-	// Recovery resets rate-limit alert so next episode warns again.
+	// Recovery resets rate-limit alert so next episode warns again (including via handleCASError).
 	_ = fs.handleError("Stat", nil)
-	_ = fs.handleError("Download", rateErr)
+	_ = fs.handleCASError("UploadIfMatch", rateErr)
 	records = sink.matching("REMOTE.S3")
-	if len(records) != 3 || records[2].fields["operation"] != "Download" {
+	if len(records) != 3 || records[2].fields["operation"] != "UploadIfMatch" {
 		t.Fatalf("expected re-armed Warn after recovery, got %d records", len(records))
 	}
 }

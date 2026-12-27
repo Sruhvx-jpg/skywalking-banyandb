@@ -181,6 +181,8 @@ func NewBackupCommand() *cobra.Command {
 	cmd.Flags().StringVar(&backupOpts.fsConfig.S3.S3ProfileName, "s3-profile", "", "S3 profile name")
 	cmd.Flags().StringVar(&backupOpts.fsConfig.S3.S3ChecksumAlgorithm, "s3-checksum-algorithm", "", "S3 checksum algorithm")
 	cmd.Flags().StringVar(&backupOpts.fsConfig.S3.S3StorageClass, "s3-storage-class", "", "S3 upload storage class")
+	cmd.Flags().StringVar(&backupOpts.fsConfig.S3.Endpoint, "s3-endpoint", "", "Custom S3-compatible endpoint URL")
+	cmd.Flags().BoolVar(&backupOpts.fsConfig.S3.UsePathStyle, "s3-use-path-style", false, "Use path-style addressing for S3-compatible endpoints")
 	// Azure flags
 	cmd.Flags().StringVar(&backupOpts.fsConfig.Azure.AzureAccountName, "azure-account-name", "", "Azure storage account name")
 	cmd.Flags().StringVar(&backupOpts.fsConfig.Azure.AzureAccountKey, "azure-account-key", "", "Azure storage account key")
@@ -389,7 +391,28 @@ func uploadFile(ctx context.Context, fs remote.FS, snapshotDir, relPath, remoteP
 	}
 	defer file.Close()
 
-	return fs.Upload(ctx, remotePath, file)
+	fileInfo, err := file.Stat()
+	if err != nil {
+		return fmt.Errorf("stat local file %s: %w", localPath, err)
+	}
+	localSize := fileInfo.Size()
+
+	if err = fs.Upload(ctx, remotePath, file); err != nil {
+		return err
+	}
+
+	statFS, ok := fs.(remote.StatFS)
+	if !ok {
+		return nil
+	}
+	remoteInfo, err := statFS.Stat(ctx, remotePath)
+	if err != nil {
+		return fmt.Errorf("stat uploaded object %s: %w", remotePath, err)
+	}
+	if remoteInfo.Size != localSize {
+		return fmt.Errorf("uploaded object %s size mismatch: remote %d != local %d", remotePath, remoteInfo.Size, localSize)
+	}
+	return nil
 }
 
 func contains(slice []string, s string) bool {

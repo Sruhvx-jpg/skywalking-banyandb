@@ -31,7 +31,9 @@ import (
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
@@ -40,6 +42,7 @@ import (
 	streamv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/stream/v1"
 	"github.com/apache/skywalking-banyandb/banyand/backup/lifecycle"
 	"github.com/apache/skywalking-banyandb/banyand/cloud"
+	"github.com/apache/skywalking-banyandb/pkg/fs/remote"
 	"github.com/apache/skywalking-banyandb/pkg/grpchelper"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
 	"github.com/apache/skywalking-banyandb/pkg/test"
@@ -389,6 +392,197 @@ var _ = ginkgo.Describe("I-4 Cruise Operational Self-Logging (_monitoring_log)",
 			}
 			g.Expect(sawQuotaAlert).To(gomega.BeTrue(), "expected LIFECYCLE.CLOUD-OFFLOAD quota circuit-breaker error in _monitoring_log")
 			g.Expect(sawSegmentErr).To(gomega.BeTrue(), "expected LIFECYCLE.CLOUD-OFFLOAD segment failure error in _monitoring_log")
+		}, 20*time.Second, 250*time.Millisecond).Should(gomega.Succeed())
+	})
+
+	ginkgo.It("verifies VerifyOnSave via DataNode ProbeService against live MinIO and records CLOUD.PROBE in _monitoring_log", func() {
+		ctx := context.Background()
+		suiteHarness.proxy.Reset()
+
+		metaDir, err := os.MkdirTemp("", "banyandb-i4-probe-meta-")
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+		dfWriter := setup.NewDiscoveryFileWriter(metaDir)
+		clusterCfg := setup.PropertyClusterConfig(dfWriter)
+		indexPath := filepath.Join(metaDir, cloud.DefaultCloudGroupsIndexFile)
+
+		// Liaison requires a schema server first, and the process-global native log sink is
+		// owned by the last role that initializes logging, so the probe DataNode starts last.
+		_, _, _, closeSchemaData := setup.DataNodeWithAddrAndDir(
+			clusterCfg,
+			setup.FastSchemaSync,
+			"--s3-endpoint="+suiteHarness.proxy.URL(),
+			"--s3-use-path-style=true",
+		)
+		liaisonAddr, closeLiaison := setup.LiaisonNode(clusterCfg, setup.FastSchemaSync)
+		_, _, _, closeProbeData := setup.DataNodeWithAddrAndDir(
+			clusterCfg,
+			setup.ReceiverFlag,
+			setup.FastSchemaSync,
+			"--logging-native-enabled=true",
+			"--logging-native-level=info",
+			"--s3-endpoint="+suiteHarness.proxy.URL(),
+			"--s3-use-path-style=true",
+			"--cloud-groups-index-path="+indexPath,
+		)
+		ginkgo.DeferCleanup(func() {
+			closeLiaison()
+			closeProbeData()
+			closeSchemaData()
+			_ = os.RemoveAll(metaDir)
+		})
+
+		conn, err := grpchelper.Conn(liaisonAddr, 10*time.Second, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		defer func() { _ = conn.Close() }()
+
+		gomega.Eventually(func() error {
+			_, queryErr := queryMonitoringLogs(conn)
+			return queryErr
+		}, 20*time.Second, 250*time.Millisecond).Should(gomega.Succeed())
+
+		dayInterval := &commonv1.IntervalRule{Unit: commonv1.IntervalRule_UNIT_DAY, Num: 1}
+		gClient := databasev1.NewGroupRegistryServiceClient(conn)
+
+		// Negative probe check: nonexistent bucket must reject creation and emit CLOUD.PROBE error.
+		const (
+			badGroup  = "i4_probe_bad_bucket"
+			badTarget = "nonexistent-sub1-probe-bucket"
+		)
+		_, err = gClient.Create(ctx, &databasev1.GroupRegistryServiceCreateRequest{
+			Group: &commonv1.Group{
+				Metadata: &commonv1.Metadata{Name: badGroup},
+				Catalog:  commonv1.Catalog_CATALOG_MEASURE,
+				ResourceOpts: &commonv1.ResourceOpts{
+					ShardNum:        1,
+					SegmentInterval: dayInterval,
+					Ttl:             dayInterval,
+					Stages: []*commonv1.LifecycleStage{{
+						Name:            "cold",
+						ShardNum:        1,
+						SegmentInterval: dayInterval,
+						Ttl:             dayInterval,
+						Close:           true,
+						CloudStorage: &commonv1.CloudStorage{
+							Provider:     "s3",
+							Target:       badTarget,
+							Prefix:       nextTestPrefix("i4-sub1-probe-bad"),
+							VerifyOnSave: true,
+						},
+					}},
+				},
+			},
+		})
+		gomega.Expect(err).To(gomega.HaveOccurred())
+		gomega.Expect(status.Code(err)).To(gomega.Equal(codes.FailedPrecondition))
+
+		_, getErr := gClient.Get(ctx, &databasev1.GroupRegistryServiceGetRequest{Group: badGroup})
+		gomega.Expect(getErr).To(gomega.HaveOccurred())
+		gomega.Expect(status.Code(getErr)).To(gomega.Equal(codes.NotFound))
+
+		gomega.Eventually(func(g gomega.Gomega) {
+			rows, queryErr := queryMonitoringLogs(conn)
+			g.Expect(queryErr).NotTo(gomega.HaveOccurred())
+
+			var matched *nativeLogRow
+			for _, r := range filterLogRows(rows, "CLOUD.PROBE") {
+				if r.tags["level"] == "error" && r.fields["target"] == badTarget {
+					rowCopy := r
+					matched = &rowCopy
+					break
+				}
+			}
+			g.Expect(matched).NotTo(gomega.BeNil(), "expected CLOUD.PROBE error record in _monitoring_log")
+			g.Expect(matched.fields["op_id"]).NotTo(gomega.BeEmpty())
+			g.Expect(matched.fields["provider"]).To(gomega.Equal("s3"))
+			g.Expect(matched.fields["target"]).To(gomega.Equal(badTarget))
+			g.Expect(matched.fields).To(gomega.HaveKey("duration"))
+			g.Expect(matched.fields["error"]).NotTo(gomega.BeEmpty())
+		}, 20*time.Second, 250*time.Millisecond).Should(gomega.Succeed())
+
+		// Positive probe check: live MinIO canary PUT+GET+DELETE, cloud_groups_index.json sync, and CLOUD.PROBE info.
+		suiteHarness.proxy.Reset()
+		const goodGroup = "i4_probe_ok"
+		goodPrefix := nextTestPrefix("i4-sub1-probe")
+
+		_, err = gClient.Create(ctx, &databasev1.GroupRegistryServiceCreateRequest{
+			Group: &commonv1.Group{
+				Metadata: &commonv1.Metadata{Name: goodGroup},
+				Catalog:  commonv1.Catalog_CATALOG_MEASURE,
+				ResourceOpts: &commonv1.ResourceOpts{
+					ShardNum:        1,
+					SegmentInterval: dayInterval,
+					Ttl:             dayInterval,
+					Stages: []*commonv1.LifecycleStage{{
+						Name:            "cold",
+						ShardNum:        1,
+						SegmentInterval: dayInterval,
+						Ttl:             dayInterval,
+						Close:           true,
+						CloudStorage: &commonv1.CloudStorage{
+							Provider:     "s3",
+							Target:       suiteHarness.bucket,
+							Prefix:       goodPrefix,
+							VerifyOnSave: true,
+						},
+					}},
+				},
+			},
+		})
+		gomega.Expect(err).To(gomega.Succeed())
+
+		var sawPut, sawGet, sawDelete bool
+		for _, req := range suiteHarness.proxy.Requests() {
+			if !strings.Contains(req.Path, goodPrefix) || !strings.Contains(req.Path, remote.ProbeObjectPrefix) {
+				continue
+			}
+			gomega.Expect(req.StatusCode).To(gomega.BeNumerically("<", http.StatusBadRequest))
+			switch req.Method {
+			case http.MethodPut:
+				sawPut = true
+			case http.MethodGet:
+				sawGet = true
+			case http.MethodDelete:
+				sawDelete = true
+			}
+		}
+		gomega.Expect(sawPut).To(gomega.BeTrue(), "expected PUT canary request against live MinIO")
+		gomega.Expect(sawGet).To(gomega.BeTrue(), "expected GET canary request against live MinIO")
+		gomega.Expect(sawDelete).To(gomega.BeTrue(), "expected DELETE canary request against live MinIO")
+
+		gomega.Eventually(func(g gomega.Gomega) {
+			idx, readErr := cloud.ReadIndex(indexPath)
+			g.Expect(readErr).NotTo(gomega.HaveOccurred())
+			var found *cloud.GroupEntry
+			for i := range idx.Groups {
+				if idx.Groups[i].Name == goodGroup {
+					found = &idx.Groups[i]
+					break
+				}
+			}
+			g.Expect(found).NotTo(gomega.BeNil())
+			g.Expect(found.Provider).To(gomega.Equal("s3"))
+			g.Expect(found.Target).To(gomega.Equal(suiteHarness.bucket))
+			g.Expect(found.Prefix).To(gomega.Equal(goodPrefix))
+		}, 10*time.Second, 50*time.Millisecond).Should(gomega.Succeed())
+
+		gomega.Eventually(func(g gomega.Gomega) {
+			rows, queryErr := queryMonitoringLogs(conn)
+			g.Expect(queryErr).NotTo(gomega.HaveOccurred())
+
+			var matched *nativeLogRow
+			for _, r := range filterLogRows(rows, "CLOUD.PROBE") {
+				if r.tags["level"] == "info" && r.fields["target"] == suiteHarness.bucket {
+					rowCopy := r
+					matched = &rowCopy
+					break
+				}
+			}
+			g.Expect(matched).NotTo(gomega.BeNil(), "expected CLOUD.PROBE info record in _monitoring_log")
+			g.Expect(matched.fields["op_id"]).NotTo(gomega.BeEmpty())
+			g.Expect(matched.fields["provider"]).To(gomega.Equal("s3"))
+			g.Expect(matched.fields["target"]).To(gomega.Equal(suiteHarness.bucket))
+			g.Expect(matched.fields).To(gomega.HaveKey("duration"))
 		}, 20*time.Second, 250*time.Millisecond).Should(gomega.Succeed())
 	})
 })

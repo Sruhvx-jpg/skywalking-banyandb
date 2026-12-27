@@ -19,6 +19,7 @@ package backup
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -38,7 +39,9 @@ import (
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
 	"github.com/apache/skywalking-banyandb/banyand/backup/snapshot"
 	"github.com/apache/skywalking-banyandb/banyand/internal/storage"
+	"github.com/apache/skywalking-banyandb/pkg/fs/remote"
 	"github.com/apache/skywalking-banyandb/pkg/fs/remote/config"
+	"github.com/apache/skywalking-banyandb/pkg/fs/remote/local"
 )
 
 func TestNewFS(t *testing.T) {
@@ -218,6 +221,124 @@ func (m *mockFS) Delete(_ context.Context, p string) error {
 func (m *mockFS) Download(_ context.Context, _ string) (io.ReadCloser, error) { return nil, nil }
 
 func (m *mockFS) Close() error { return nil }
+
+type mockStatFS struct {
+	mockFS
+	statErr  error
+	statSize int64
+}
+
+func (m *mockStatFS) Stat(_ context.Context, _ string) (remote.ObjectInfo, error) {
+	if m.statErr != nil {
+		return remote.ObjectInfo{}, m.statErr
+	}
+	return remote.ObjectInfo{Size: m.statSize}, nil
+}
+
+func TestBackupCommandS3Flags(t *testing.T) {
+	cmd := NewBackupCommand()
+	if err := cmd.ParseFlags([]string{
+		"--s3-endpoint=http://127.0.0.1:9000",
+		"--s3-use-path-style=true",
+	}); err != nil {
+		t.Fatalf("ParseFlags() error = %v", err)
+	}
+
+	gotEndpoint, err := cmd.Flags().GetString("s3-endpoint")
+	if err != nil {
+		t.Fatalf("GetString(s3-endpoint) error = %v", err)
+	}
+	if gotEndpoint != "http://127.0.0.1:9000" {
+		t.Errorf("s3-endpoint = %q, want %q", gotEndpoint, "http://127.0.0.1:9000")
+	}
+
+	gotPathStyle, err := cmd.Flags().GetBool("s3-use-path-style")
+	if err != nil {
+		t.Fatalf("GetBool(s3-use-path-style) error = %v", err)
+	}
+	if !gotPathStyle {
+		t.Errorf("s3-use-path-style = false, want true")
+	}
+}
+
+func TestUploadFileStatVerification(t *testing.T) {
+	const relPath = "part.bin"
+	const remotePath = "daily/stream/part.bin"
+	payload := []byte("0123456789abcdef")
+
+	newSnapshotDir := func(t *testing.T) string {
+		t.Helper()
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, relPath), payload, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+
+	t.Run("StatFS with matching size succeeds", func(t *testing.T) {
+		dir := newSnapshotDir(t)
+		m := &mockStatFS{statSize: int64(len(payload))}
+		if err := uploadFile(context.Background(), m, dir, relPath, remotePath); err != nil {
+			t.Fatalf("uploadFile() error = %v, want nil", err)
+		}
+	})
+
+	t.Run("StatFS with mismatched size fails", func(t *testing.T) {
+		dir := newSnapshotDir(t)
+		m := &mockStatFS{statSize: int64(len(payload)) - 1}
+		err := uploadFile(context.Background(), m, dir, relPath, remotePath)
+		if err == nil {
+			t.Fatal("uploadFile() error = nil, want size mismatch error")
+		}
+		if !strings.Contains(err.Error(), "size mismatch") {
+			t.Errorf("uploadFile() error = %v, want size mismatch message", err)
+		}
+	})
+
+	t.Run("StatFS returning Stat error fails cleanly", func(t *testing.T) {
+		dir := newSnapshotDir(t)
+		wantErr := errors.New("head object failed")
+		m := &mockStatFS{statErr: wantErr}
+		err := uploadFile(context.Background(), m, dir, relPath, remotePath)
+		if err == nil {
+			t.Fatal("uploadFile() error = nil, want Stat error")
+		}
+		if !errors.Is(err, wantErr) {
+			t.Errorf("uploadFile() error = %v, want wrapped %v", err, wantErr)
+		}
+	})
+
+	t.Run("non-StatFS backend succeeds without Stat", func(t *testing.T) {
+		dir := newSnapshotDir(t)
+		localFS, err := local.NewFS(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer localFS.Close()
+		if _, ok := localFS.(remote.StatFS); ok {
+			t.Fatal("local.fs unexpectedly implements remote.StatFS")
+		}
+		if err := uploadFile(context.Background(), localFS, dir, relPath, remotePath); err != nil {
+			t.Fatalf("uploadFile() with localFS error = %v, want nil", err)
+		}
+	})
+}
+
+func TestBackupSnapshotStatVerificationBlocksOrphanDeletion(t *testing.T) {
+	tmpDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tmpDir, "archive.tm"), []byte("payload"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	m := &mockStatFS{statSize: 1}
+	err := backupSnapshot(context.Background(), m, tmpDir, "test-snapshot", "daily", 2)
+	if err == nil {
+		t.Fatal("expected backupSnapshot to fail on StatFS size mismatch")
+	}
+	if len(m.deleted) != 0 {
+		t.Errorf("orphans must not be deleted on verification failure, deleted = %v", m.deleted)
+	}
+}
 
 func TestBackupSnapshot(t *testing.T) {
 	tmpDir := t.TempDir()

@@ -138,6 +138,10 @@ func newRunCommand() *cobra.Command {
 	cmd.Flags().StringVar(&fsConfig.S3.S3ConfigFilePath, "s3-config-file", "", "Path to the s3 configuration file")
 	cmd.Flags().StringVar(&fsConfig.S3.S3CredentialFilePath, "s3-credential-file", "", "Path to the s3 credential file")
 	cmd.Flags().StringVar(&fsConfig.S3.S3ProfileName, "s3-profile", "", "S3 profile name")
+	cmd.Flags().StringVar(&fsConfig.S3.S3ChecksumAlgorithm, "s3-checksum-algorithm", "", "S3 checksum algorithm")
+	cmd.Flags().StringVar(&fsConfig.S3.S3StorageClass, "s3-storage-class", "", "S3 upload storage class")
+	cmd.Flags().StringVar(&fsConfig.S3.Endpoint, "s3-endpoint", "", "Custom S3-compatible endpoint URL")
+	cmd.Flags().BoolVar(&fsConfig.S3.UsePathStyle, "s3-use-path-style", false, "Use path-style addressing for S3-compatible endpoints")
 	// Azure flags
 	cmd.Flags().StringVar(&fsConfig.Azure.AzureAccountName, "azure-account-name", "", "Azure storage account name")
 	cmd.Flags().StringVar(&fsConfig.Azure.AzureAccountKey, "azure-account-key", "", "Azure storage account key")

@@ -26,6 +26,10 @@ func (e Error) Error() string { return string(e) }
 const (
 	// ErrAlreadyExists is returned by ConditionalUploader when the target cloud key already exists.
 	ErrAlreadyExists Error = "cloud object already exists"
+	// ErrPreconditionFailed is returned by ConditionalUpdater when the object's remote ETag does not match expectedETag.
+	ErrPreconditionFailed Error = "cloud object precondition failed"
+	// ErrInvalidRange is returned by RangeReaderFS when the requested byte range is not satisfiable.
+	ErrInvalidRange Error = "cloud object range not satisfiable"
 	// ErrQuotaExceeded is returned when cloud storage rejects a write due to full quota or disk.
 	ErrQuotaExceeded Error = "cloud storage quota exceeded"
 	// ErrCleanupPermissionDenied is returned when IAM permissions prevent listing, aborting, or verifying incomplete multipart uploads.

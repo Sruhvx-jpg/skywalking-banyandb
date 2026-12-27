@@ -289,3 +289,51 @@ func (r *restoreTraversalFS) Delete(_ context.Context, _ string) error {
 func (r *restoreTraversalFS) Close() error {
 	return nil
 }
+
+func TestRestoreCommandS3Flags(t *testing.T) {
+	rootCmd := NewRestoreCommand()
+	runCmd, _, err := rootCmd.Find([]string{"run"})
+	if err != nil {
+		t.Fatalf("Find(run) error = %v", err)
+	}
+	if err := runCmd.ParseFlags([]string{
+		"--s3-endpoint=http://127.0.0.1:9000",
+		"--s3-use-path-style=true",
+		"--s3-checksum-algorithm=CRC32C",
+		"--s3-storage-class=STANDARD_IA",
+	}); err != nil {
+		t.Fatalf("ParseFlags() error = %v", err)
+	}
+
+	gotEndpoint, err := runCmd.Flags().GetString("s3-endpoint")
+	if err != nil {
+		t.Fatalf("GetString(s3-endpoint) error = %v", err)
+	}
+	if gotEndpoint != "http://127.0.0.1:9000" {
+		t.Errorf("s3-endpoint = %q, want %q", gotEndpoint, "http://127.0.0.1:9000")
+	}
+
+	gotPathStyle, err := runCmd.Flags().GetBool("s3-use-path-style")
+	if err != nil {
+		t.Fatalf("GetBool(s3-use-path-style) error = %v", err)
+	}
+	if !gotPathStyle {
+		t.Errorf("s3-use-path-style = false, want true")
+	}
+
+	gotChecksum, err := runCmd.Flags().GetString("s3-checksum-algorithm")
+	if err != nil {
+		t.Fatalf("GetString(s3-checksum-algorithm) error = %v", err)
+	}
+	if gotChecksum != "CRC32C" {
+		t.Errorf("s3-checksum-algorithm = %q, want %q", gotChecksum, "CRC32C")
+	}
+
+	gotStorageClass, err := runCmd.Flags().GetString("s3-storage-class")
+	if err != nil {
+		t.Fatalf("GetString(s3-storage-class) error = %v", err)
+	}
+	if gotStorageClass != "STANDARD_IA" {
+		t.Errorf("s3-storage-class = %q, want %q", gotStorageClass, "STANDARD_IA")
+	}
+}

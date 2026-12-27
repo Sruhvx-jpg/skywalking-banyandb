@@ -134,6 +134,23 @@ func httpStatusCode(err error) int {
 	return 0
 }
 
+func isInvalidRange(err error) bool {
+	if err == nil {
+		return false
+	}
+
+	if httpStatusCode(err) == http.StatusRequestedRangeNotSatisfiable {
+		return true
+	}
+
+	var apiErr smithy.APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+
+	return apiErr.ErrorCode() == "InvalidRange"
+}
+
 func isRateLimited(err error) bool {
 	if err == nil {
 		return false
@@ -156,15 +173,26 @@ func isRateLimited(err error) bool {
 	}
 }
 
-func wrapS3Error(err error) error {
+func wrapS3ErrorWithPrecondition(err error, preconditionErr remote.Error) error {
 	if err == nil {
 		return nil
 	}
 	if isQuotaExceeded(err) {
 		return fmt.Errorf("%w: %w", remote.ErrQuotaExceeded, err)
 	}
+	if isInvalidRange(err) {
+		return fmt.Errorf("%w: %w", remote.ErrInvalidRange, err)
+	}
 	if isPreconditionFailed(err) {
-		return fmt.Errorf("%w: %w", remote.ErrAlreadyExists, err)
+		return fmt.Errorf("%w: %w", preconditionErr, err)
 	}
 	return err
+}
+
+func wrapS3Error(err error) error {
+	return wrapS3ErrorWithPrecondition(err, remote.ErrAlreadyExists)
+}
+
+func wrapCASUpdateError(err error) error {
+	return wrapS3ErrorWithPrecondition(err, remote.ErrPreconditionFailed)
 }

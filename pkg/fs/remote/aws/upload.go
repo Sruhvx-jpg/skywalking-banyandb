@@ -19,7 +19,9 @@ package aws
 
 import (
 	"context"
+	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -37,7 +39,10 @@ const (
 	defaultUploadFailTimeout        = 10 * time.Second
 )
 
-var _ remote.ConditionalUploader = (*s3FS)(nil)
+var (
+	_ remote.ConditionalUploader = (*s3FS)(nil)
+	_ remote.ConditionalUpdater  = (*s3FS)(nil)
+)
 
 func newTransferClient(client *s3.Client) *transfermanager.Client {
 	return transfermanager.New(client, func(o *transfermanager.Options) {
@@ -81,4 +86,46 @@ func (s *s3FS) UploadIfNotExists(ctx context.Context, path string, data io.Reade
 		StorageClass:      s.storageClass,
 	})
 	return s.handleError("UploadIfNotExists", err)
+}
+
+// UploadIfMatch writes data to path only when the current remote object ETag matches expectedETag.
+func (s *s3FS) UploadIfMatch(ctx context.Context, path string, data io.Reader, expectedETag string) (remote.ObjectInfo, error) {
+	etag, err := normalizeETag(expectedETag)
+	if err != nil {
+		return remote.ObjectInfo{}, err
+	}
+
+	key := s.getFullPath(path)
+	resp, err := s.client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket:            aws.String(s.bucket),
+		Key:               aws.String(key),
+		Body:              data,
+		IfMatch:           aws.String(etag),
+		ChecksumAlgorithm: s.checksumAlgorithm,
+		StorageClass:      s.storageClass,
+	})
+	if err != nil {
+		return remote.ObjectInfo{}, s.handleCASError("UploadIfMatch", err)
+	}
+	_ = s.handleCASError("UploadIfMatch", nil)
+
+	return remote.ObjectInfo{
+		ETag:           aws.ToString(resp.ETag),
+		ChecksumCRC32C: aws.ToString(resp.ChecksumCRC32C),
+		Size:           aws.ToInt64(resp.Size),
+	}, nil
+}
+
+func normalizeETag(etag string) (string, error) {
+	trimmed := strings.TrimSpace(etag)
+	if trimmed == "" || strings.Trim(trimmed, `"`) == "" {
+		return "", fmt.Errorf("expectedETag must not be empty")
+	}
+	if strings.HasPrefix(trimmed, `W/"`) && strings.HasSuffix(trimmed, `"`) && len(trimmed) >= 4 {
+		return trimmed, nil
+	}
+	if strings.HasPrefix(trimmed, `"`) && strings.HasSuffix(trimmed, `"`) && len(trimmed) >= 2 {
+		return trimmed, nil
+	}
+	return `"` + strings.Trim(trimmed, `"`) + `"`, nil
 }

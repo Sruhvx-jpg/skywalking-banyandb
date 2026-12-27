@@ -29,6 +29,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
@@ -122,6 +123,9 @@ func TestNewS3ClientOptions(t *testing.T) {
 		}
 		if opts.Retryer == nil {
 			t.Fatal("Retryer = nil, want non-nil custom retryer")
+		}
+		if opts.HTTPClient == nil {
+			t.Fatal("HTTPClient = nil, want pooled *http.Client")
 		}
 		quotaErr := &smithyhttp.ResponseError{
 			Response: &smithyhttp.Response{Response: &http.Response{StatusCode: http.StatusInsufficientStorage}},
@@ -469,4 +473,40 @@ func TestGetPrefixPathAndListIsolation(t *testing.T) {
 			t.Fatalf("sent prefixes = %v, want [prod/seg-1/replicas/node-1/ prod/]", gotPrefixes)
 		}
 	})
+}
+
+func TestS3FSHTTP2TransportPooling(t *testing.T) {
+	t.Setenv("AWS_REGION", "us-east-1")
+	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+	t.Setenv("AWS_ACCESS_KEY_ID", "test-ak")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "test-sk")
+
+	fs, err := NewFSWithContext(context.Background(), "my-bucket/cluster-a", &config2.FsConfig{
+		S3: &config2.S3Config{
+			Endpoint:     "http://127.0.0.1:9000",
+			UsePathStyle: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewFSWithContext failed: %v", err)
+	}
+	s3fs := fs.(*s3FS)
+	if s3fs.transport == nil {
+		t.Fatal("s3FS.transport = nil, want pooled *http.Transport")
+	}
+	if !s3fs.transport.ForceAttemptHTTP2 {
+		t.Fatal("ForceAttemptHTTP2 = false, want true")
+	}
+	if s3fs.transport.MaxIdleConnsPerHost < 128 {
+		t.Fatalf("MaxIdleConnsPerHost = %d, want >= 128", s3fs.transport.MaxIdleConnsPerHost)
+	}
+	if s3fs.transport.MaxIdleConns != 256 || s3fs.transport.MaxConnsPerHost != 256 {
+		t.Fatalf("MaxIdleConns=%d MaxConnsPerHost=%d, want 256/256", s3fs.transport.MaxIdleConns, s3fs.transport.MaxConnsPerHost)
+	}
+	if s3fs.transport.IdleConnTimeout != 90*time.Second {
+		t.Fatalf("IdleConnTimeout = %s, want 90s", s3fs.transport.IdleConnTimeout)
+	}
+	if err := fs.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
 }
