@@ -102,6 +102,10 @@ func newStandaloneCmd(runners ...run.Unit) *cobra.Command {
 	}
 	cloudIndexSvc := cloud.NewIndexService(metaSvc, export.MustBackend(propertySvc, "property").GetDataPath)
 	cloudProbeSvc := cloud.NewProbeService(dataPipeline)
+	cloudSchemaMirrorSvc := cloud.NewSchemaMirrorService(
+		metaSvc,
+		cloud.WithS3FlagGetters(cloudProbeSvc.S3Endpoint, cloudProbeSvc.S3UsePathStyle),
+	)
 	nr := grpc.NewLocalNodeRegistry()
 	grpcServer := grpc.NewServer(ctx, dataPipeline, dataPipeline, dataPipeline, metaSvc, grpc.NodeRegistries{
 		MeasureLiaisonNodeRegistry: nr,
@@ -121,6 +125,7 @@ func newStandaloneCmd(runners ...run.Unit) *cobra.Command {
 		metricSvc,
 		metaSvc,
 		cloudIndexSvc,
+		cloudSchemaMirrorSvc,
 		pm,
 		logSvc,
 		propertySvc,

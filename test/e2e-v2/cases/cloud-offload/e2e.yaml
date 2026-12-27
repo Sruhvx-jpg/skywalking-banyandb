@@ -1,0 +1,65 @@
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+setup:
+  env: compose
+  file: docker-compose.yml
+  timeout: 20m
+  init-system-environment: ../../script/env
+  steps:
+    - name: set PATH
+      command: export PATH=/tmp/skywalking-infra-e2e/bin:$PATH
+    - name: install buf
+      command: GOBIN=/tmp/skywalking-infra-e2e/bin go install github.com/bufbuild/buf/cmd/buf@v1.47.2
+    - name: install grpcurl
+      command: GOBIN=/tmp/skywalking-infra-e2e/bin go install github.com/fullstorydev/grpcurl/cmd/grpcurl@v1.9.3
+    - name: build BanyanDB API descriptor set
+      command: buf build api/proto -o /tmp/cloud-offload-api.bin
+
+verify:
+  retry:
+    count: 0
+  fail-fast: true
+  cases:
+    - query: >-
+        bash test/e2e-v2/cases/cloud-offload/check-sub1-probe-index.sh
+        ${liaison_host}:${liaison_17913}
+      expected: expected/sub1.yaml
+    - query: >-
+        bash test/e2e-v2/cases/cloud-offload/check-sub2-offload.sh
+        ${liaison_host}:${liaison_17913} ${liaison_host}:${liaison_17912}
+      expected: expected/sub2.yaml
+    - query: >-
+        bash test/e2e-v2/cases/cloud-offload/check-sub3-recovery.sh
+        ${liaison_host}:${liaison_17913} ${liaison_host}:${liaison_17912}
+      expected: expected/sub3.yaml
+    - query: >-
+        bash test/e2e-v2/cases/cloud-offload/check-sub7-restore.sh
+        ${dr_target_host}:${dr_target_17913}
+      expected: expected/sub7.yaml
+
+cleanup:
+  on: always
+  collect:
+    on: failure
+    output-dir: $SW_INFRA_E2E_LOG_DIR/banyandb-data
+    items:
+      - service: data0
+        paths:
+          - /tmp/measure/
+          - /tmp/property/
+      - service: lifecycle0
+        paths:
+          - /var/lib/lifecycle/

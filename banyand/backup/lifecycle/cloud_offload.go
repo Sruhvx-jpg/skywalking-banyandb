@@ -33,7 +33,9 @@ import (
 
 	"github.com/apache/skywalking-banyandb/api/common"
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
+	"github.com/apache/skywalking-banyandb/banyand/cloud"
 	"github.com/apache/skywalking-banyandb/banyand/internal/storage"
+	"github.com/apache/skywalking-banyandb/banyand/metadata"
 	"github.com/apache/skywalking-banyandb/pkg/fs/remote"
 	remoteaws "github.com/apache/skywalking-banyandb/pkg/fs/remote/aws"
 	remoteconfig "github.com/apache/skywalking-banyandb/pkg/fs/remote/config"
@@ -44,6 +46,7 @@ import (
 type cloudOffloadConfig struct {
 	Monitor               *cloudTransferMonitor
 	RecoveryLogger        *logger.Logger
+	Metadata              metadata.Repo
 	ScratchDir            string
 	ProgressDir           string
 	ResumeMode            string
@@ -56,6 +59,7 @@ type cloudOffloadConfig struct {
 type cloudOffloader struct {
 	fs                    remote.FS
 	statFS                remote.StatFS
+	metadata              metadata.Repo
 	monitor               *cloudTransferMonitor
 	recoveryL             *logger.Logger
 	scratchDir            string
@@ -68,13 +72,14 @@ type cloudOffloader struct {
 }
 
 type shardOffloadTarget struct {
-	group         *GroupConfig
-	opID          string
-	segmentSuffix string
-	segmentDir    string
-	shardDir      string
-	snapshotID    string
-	shardID       uint32
+	group          *GroupConfig
+	opID           string
+	segmentSuffix  string
+	segmentDir     string
+	shardDir       string
+	snapshotID     string
+	schemaRevision int64
+	shardID        uint32
 }
 
 type shardOffloadStats struct {
@@ -124,6 +129,7 @@ func newCloudOffloader(cloudFS remote.FS, cfg cloudOffloadConfig) (*cloudOffload
 	return &cloudOffloader{
 		fs:                    cloudFS,
 		statFS:                statFS,
+		metadata:              cfg.Metadata,
 		monitor:               cfg.Monitor,
 		recoveryL:             cfg.RecoveryLogger,
 		scratchDir:            cfg.ScratchDir,
@@ -149,6 +155,18 @@ func (o *cloudOffloader) offloadSegmentWithStats(
 	segmentDir string,
 	snapshotID string,
 ) (segmentOffloadResult, error) {
+	return o.offloadSegmentWithSchemaRevision(ctx, opID, group, segmentSuffix, segmentDir, snapshotID, group.Metadata.GetModRevision())
+}
+
+func (o *cloudOffloader) offloadSegmentWithSchemaRevision(
+	ctx context.Context,
+	opID string,
+	group *GroupConfig,
+	segmentSuffix string,
+	segmentDir string,
+	snapshotID string,
+	schemaRevision int64,
+) (segmentOffloadResult, error) {
 	start := time.Now()
 	res := segmentOffloadResult{
 		opID:    opID,
@@ -167,13 +185,14 @@ func (o *cloudOffloader) offloadSegmentWithStats(
 	res.shards = len(shards)
 	for _, sh := range shards {
 		target := shardOffloadTarget{
-			group:         group,
-			opID:          opID,
-			segmentSuffix: segmentSuffix,
-			segmentDir:    segmentDir,
-			shardDir:      sh.dir,
-			snapshotID:    snapshotID,
-			shardID:       sh.id,
+			group:          group,
+			opID:           opID,
+			segmentSuffix:  segmentSuffix,
+			segmentDir:     segmentDir,
+			shardDir:       sh.dir,
+			snapshotID:     snapshotID,
+			schemaRevision: schemaRevision,
+			shardID:        sh.id,
 		}
 		stats, shardErr := o.offloadShard(ctx, target)
 		if shardErr != nil {
@@ -268,6 +287,11 @@ func (o *cloudOffloader) offloadShard(ctx context.Context, target shardOffloadTa
 		})
 	}
 
+	schemaRevision := target.schemaRevision
+	if schemaRevision <= 0 {
+		schemaRevision = group.Metadata.GetModRevision()
+	}
+
 	manifest := &cloudReplicaManifest{
 		SnapshotID:     target.snapshotID,
 		Group:          group.Metadata.Name,
@@ -275,7 +299,7 @@ func (o *cloudOffloader) offloadShard(ctx context.Context, target shardOffloadTa
 		Segment:        "seg-" + target.segmentSuffix,
 		ShardID:        target.shardID,
 		NodeID:         group.SelfNodeID,
-		SchemaRevision: group.Metadata.GetModRevision(),
+		SchemaRevision: schemaRevision,
 		Parts:          partNames,
 		Files:          manifestFiles,
 	}
@@ -707,6 +731,7 @@ func (l *lifecycleService) offloadGroupToCloudWithResults(
 	offloader, err := newCloudOffloader(cloudFS, cloudOffloadConfig{
 		Monitor:            l.cloudMonitor,
 		RecoveryLogger:     l.recoveryLogger(),
+		Metadata:           l.metadata,
 		ScratchDir:         l.lifecycleScratchDir,
 		ProgressDir:        filepath.Dir(l.progressFilePath),
 		ResumeMode:         l.resumeMode,
@@ -729,6 +754,25 @@ func (l *lifecycleService) offloadGroupToCloudWithResults(
 		return nil, err
 	}
 
+	effectiveSchemaRevision := group.Metadata.GetModRevision()
+	if offloader.metadata != nil {
+		if _, supportsCAS := cloudFS.(remote.ConditionalUpdater); supportsCAS {
+			snap, _, syncErr := cloud.SyncGroupSchemaSnapshot(ctx, offloader.metadata, group.Group, cloudFS)
+			if syncErr != nil {
+				cl.Error().
+					Str("op_id", groupOpID).
+					Str("group", group.Metadata.Name).
+					Str("catalog", catalogDirName(group.Catalog)).
+					Err(syncErr).
+					Msg("failed to sync pre-manifest group schema snapshot")
+				return nil, syncErr
+			}
+			if snap != nil {
+				effectiveSchemaRevision = snap.Revision
+			}
+		}
+	}
+
 	segDur := l.calculateTTLDuration(segInterval)
 	pendingBytes, oldestSec := computePendingBacklog(groupDir, suffixes)
 	freeBytes := l.observeCloudDiskWatermark(groupOpID, group, groupDir)
@@ -739,7 +783,7 @@ func (l *lifecycleService) offloadGroupToCloudWithResults(
 	for _, suffix := range suffixes {
 		segOpID := uuid.NewString()
 		segDir := filepath.Join(groupDir, "seg-"+suffix)
-		res, segErr := offloader.offloadSegmentWithStats(ctx, segOpID, group, suffix, segDir, snapshotID)
+		res, segErr := offloader.offloadSegmentWithSchemaRevision(ctx, segOpID, group, suffix, segDir, snapshotID, effectiveSchemaRevision)
 		if segErr != nil {
 			cl.Error().
 				Str("op_id", segOpID).

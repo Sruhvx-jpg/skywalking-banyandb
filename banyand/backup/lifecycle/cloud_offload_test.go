@@ -20,10 +20,12 @@ package lifecycle
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"hash/crc32"
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -32,9 +34,13 @@ import (
 	"github.com/stretchr/testify/require"
 
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
+	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
 	"github.com/apache/skywalking-banyandb/banyand/internal/storage"
+	"github.com/apache/skywalking-banyandb/banyand/metadata"
+	"github.com/apache/skywalking-banyandb/banyand/metadata/schema"
 	"github.com/apache/skywalking-banyandb/pkg/fs/remote"
 	"github.com/apache/skywalking-banyandb/pkg/logger"
+	"github.com/apache/skywalking-banyandb/pkg/schema/mirror"
 	"github.com/apache/skywalking-banyandb/pkg/timestamp"
 )
 
@@ -331,4 +337,237 @@ func TestCloudOffloader(t *testing.T) {
 		require.Contains(t, summary.fields, "duration")
 		require.Equal(t, true, summary.fields["pruned"])
 	})
+
+	t.Run("pre_manifest_schema_sync_uploads_before_snp_and_stamps_max_child_revision", func(t *testing.T) {
+		snapDir := filepath.Join(t.TempDir(), "20260610T000000")
+		segDir := filepath.Join(snapDir, "sw_metric", "seg-20260601")
+		require.NoError(t, os.MkdirAll(filepath.Join(segDir, "shard-0", "0000000000000001"), 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(segDir, "shard-0", "0000000000000001", "meta.bin"), []byte("m"), 0o600))
+
+		cloudFS := newCASMemCloudFS()
+		repo := &stubOffloadSchemaRepo{
+			indexRules: []*databasev1.IndexRule{{
+				Metadata: &commonv1.Metadata{Group: "sw_metric", Name: "ir1", ModRevision: 9},
+			}},
+			measures: []*databasev1.Measure{{
+				Metadata: &commonv1.Metadata{Group: "sw_metric", Name: "cpm", ModRevision: 15},
+			}},
+			bindings: []*databasev1.IndexRuleBinding{{
+				Metadata: &commonv1.Metadata{Group: "sw_metric", Name: "irb1", ModRevision: 11},
+			}},
+		}
+
+		svc := &lifecycleService{
+			metadata:         repo,
+			progressFilePath: filepath.Join(t.TempDir(), "progress.json"),
+			cloudFSFactory: func(context.Context, *commonv1.CloudStorage) (remote.FS, error) {
+				return cloudFS, nil
+			},
+		}
+		gc := &GroupConfig{
+			Group: &commonv1.Group{
+				Metadata: &commonv1.Metadata{Name: "sw_metric", ModRevision: 3},
+				Catalog:  commonv1.Catalog_CATALOG_MEASURE,
+				ResourceOpts: &commonv1.ResourceOpts{
+					Stages: []*commonv1.LifecycleStage{{
+						Name:         "cold",
+						Close:        true,
+						CloudStorage: &commonv1.CloudStorage{Provider: "s3", Target: "b1"},
+					}},
+				},
+			},
+			SegmentInterval: dayInterval(1),
+			CloudStorage:    &commonv1.CloudStorage{Provider: "s3", Target: "b1"},
+			SelfNodeID:      "node-1",
+		}
+		tr := &timestamp.TimeRange{End: time.Date(2026, 6, 5, 0, 0, 0, 0, time.Local), IncludeStart: true}
+
+		committed, err := svc.offloadGroupToCloud(ctx, gc, snapDir, tr)
+		require.NoError(t, err)
+		require.Equal(t, []string{"20260601"}, committed)
+
+		revKey := "measure/sw_metric/schemas/rev-15.json"
+		latestKey := "measure/sw_metric/schemas/latest.json"
+		manifestKey := "measure/sw_metric/seg-20260601/shard-0/replicas/node-1/manifests/20260610T000000.snp"
+
+		_, hasRev := cloudFS.objects[revKey]
+		_, hasLatest := cloudFS.objects[latestKey]
+		rawManifest, hasManifest := cloudFS.objects[manifestKey]
+		require.True(t, hasRev)
+		require.True(t, hasLatest)
+		require.True(t, hasManifest)
+
+		// Verify schemas/rev-15.json and schemas/latest.json were committed BEFORE the .snp manifest.
+		revIdx := cloudFS.uploadIndex(revKey)
+		latestIdx := cloudFS.uploadIndex(latestKey)
+		manifestIdx := cloudFS.uploadIndex(manifestKey)
+		require.GreaterOrEqual(t, revIdx, 0)
+		require.GreaterOrEqual(t, latestIdx, 0)
+		require.Greater(t, manifestIdx, revIdx)
+		require.Greater(t, manifestIdx, latestIdx)
+
+		var manifest cloudReplicaManifest
+		require.NoError(t, json.Unmarshal(rawManifest, &manifest))
+		require.Equal(t, int64(15), manifest.SchemaRevision)
+
+		loaded, err := mirror.LoadGroupSchema(ctx, cloudFS, "measure", "sw_metric")
+		require.NoError(t, err)
+		require.Equal(t, int64(15), loaded.Revision)
+		require.Len(t, loaded.Measures, 1)
+		require.Len(t, loaded.IndexRules, 1)
+		require.Len(t, loaded.IndexRuleBindings, 1)
+	})
+
+	t.Run("pre_manifest_schema_sync_failure_aborts_before_manifest_commit", func(t *testing.T) {
+		snapDir := filepath.Join(t.TempDir(), "20260610T000000")
+		segDir := filepath.Join(snapDir, "sw_metric", "seg-20260601")
+		require.NoError(t, os.MkdirAll(filepath.Join(segDir, "shard-0", "0000000000000001"), 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(segDir, "shard-0", "0000000000000001", "meta.bin"), []byte("m"), 0o600))
+
+		cloudFS := newCASMemCloudFS()
+		cloudFS.uploadErr = errors.New("schema sync failed")
+		svc := &lifecycleService{
+			metadata:         &stubOffloadSchemaRepo{},
+			progressFilePath: filepath.Join(t.TempDir(), "progress.json"),
+			cloudFSFactory: func(context.Context, *commonv1.CloudStorage) (remote.FS, error) {
+				return cloudFS, nil
+			},
+		}
+		gc := &GroupConfig{
+			Group: &commonv1.Group{
+				Metadata: &commonv1.Metadata{Name: "sw_metric", ModRevision: 3},
+				Catalog:  commonv1.Catalog_CATALOG_MEASURE,
+				ResourceOpts: &commonv1.ResourceOpts{
+					Stages: []*commonv1.LifecycleStage{{
+						Name:         "cold",
+						Close:        true,
+						CloudStorage: &commonv1.CloudStorage{Provider: "s3", Target: "b1"},
+					}},
+				},
+			},
+			SegmentInterval: dayInterval(1),
+			CloudStorage:    &commonv1.CloudStorage{Provider: "s3", Target: "b1"},
+			SelfNodeID:      "node-1",
+		}
+		tr := &timestamp.TimeRange{End: time.Date(2026, 6, 5, 0, 0, 0, 0, time.Local), IncludeStart: true}
+
+		_, err := svc.offloadGroupToCloud(ctx, gc, snapDir, tr)
+		require.Error(t, err)
+		_, hasManifest := cloudFS.objects["measure/sw_metric/seg-20260601/shard-0/replicas/node-1/manifests/20260610T000000.snp"]
+		require.False(t, hasManifest)
+	})
+}
+
+type casMemCloudFS struct {
+	*auditMemCloudFS
+	orderMu     sync.Mutex
+	uploadOrder []string
+}
+
+func newCASMemCloudFS() *casMemCloudFS {
+	return &casMemCloudFS{auditMemCloudFS: newAuditMemCloudFS()}
+}
+
+func (c *casMemCloudFS) recordKey(p string) {
+	c.orderMu.Lock()
+	c.uploadOrder = append(c.uploadOrder, p)
+	c.orderMu.Unlock()
+}
+
+func (c *casMemCloudFS) uploadIndex(p string) int {
+	c.orderMu.Lock()
+	defer c.orderMu.Unlock()
+	for i, k := range c.uploadOrder {
+		if k == p {
+			return i
+		}
+	}
+	return -1
+}
+
+func (c *casMemCloudFS) UploadIfNotExists(ctx context.Context, p string, data io.Reader) error {
+	if err := c.auditMemCloudFS.UploadIfNotExists(ctx, p, data); err != nil {
+		return err
+	}
+	c.recordKey(p)
+	return nil
+}
+
+func (c *casMemCloudFS) UploadIfMatch(ctx context.Context, p string, data io.Reader, expectedETag string) (remote.ObjectInfo, error) {
+	if c.uploadErr != nil {
+		return remote.ObjectInfo{}, c.uploadErr
+	}
+	info, err := c.Stat(ctx, p)
+	if err != nil || info.ETag != expectedETag {
+		return remote.ObjectInfo{}, remote.ErrPreconditionFailed
+	}
+	raw, err := io.ReadAll(data)
+	if err != nil {
+		return remote.ObjectInfo{}, err
+	}
+	c.mu.Lock()
+	c.objects[p] = raw
+	c.mu.Unlock()
+	c.recordKey(p)
+	return c.Stat(ctx, p)
+}
+
+type stubOffloadSchemaRepo struct {
+	metadata.Repo
+	indexRules []*databasev1.IndexRule
+	measures   []*databasev1.Measure
+	bindings   []*databasev1.IndexRuleBinding
+	topNs      []*databasev1.TopNAggregation
+}
+
+func (r *stubOffloadSchemaRepo) IndexRuleRegistry() schema.IndexRule {
+	return &stubOffloadIndexRuleReg{rules: r.indexRules}
+}
+
+func (r *stubOffloadSchemaRepo) IndexRuleBindingRegistry() schema.IndexRuleBinding {
+	return &stubOffloadBindingReg{bindings: r.bindings}
+}
+
+func (r *stubOffloadSchemaRepo) MeasureRegistry() schema.Measure {
+	return &stubOffloadMeasureReg{measures: r.measures}
+}
+
+func (r *stubOffloadSchemaRepo) TopNAggregationRegistry() schema.TopNAggregation {
+	return &stubOffloadTopNReg{topNs: r.topNs}
+}
+
+type stubOffloadIndexRuleReg struct {
+	schema.IndexRule
+	rules []*databasev1.IndexRule
+}
+
+func (s *stubOffloadIndexRuleReg) ListIndexRule(context.Context, schema.ListOpt) ([]*databasev1.IndexRule, error) {
+	return s.rules, nil
+}
+
+type stubOffloadBindingReg struct {
+	schema.IndexRuleBinding
+	bindings []*databasev1.IndexRuleBinding
+}
+
+func (s *stubOffloadBindingReg) ListIndexRuleBinding(context.Context, schema.ListOpt) ([]*databasev1.IndexRuleBinding, error) {
+	return s.bindings, nil
+}
+
+type stubOffloadMeasureReg struct {
+	schema.Measure
+	measures []*databasev1.Measure
+}
+
+func (s *stubOffloadMeasureReg) ListMeasure(context.Context, schema.ListOpt) ([]*databasev1.Measure, error) {
+	return s.measures, nil
+}
+
+type stubOffloadTopNReg struct {
+	schema.TopNAggregation
+	topNs []*databasev1.TopNAggregation
+}
+
+func (s *stubOffloadTopNReg) ListTopNAggregation(context.Context, schema.ListOpt) ([]*databasev1.TopNAggregation, error) {
+	return s.topNs, nil
 }

@@ -81,6 +81,16 @@ func (*ProbeService) Validate() error {
 	return nil
 }
 
+// S3Endpoint returns the configured custom S3 endpoint URL.
+func (s *ProbeService) S3Endpoint() string {
+	return s.s3Endpoint
+}
+
+// S3UsePathStyle returns whether path-style S3 addressing is enabled.
+func (s *ProbeService) S3UsePathStyle() bool {
+	return s.s3UsePathStyle
+}
+
 // PreRun subscribes ProbeService to TopicCloudStorageProbe on the node pipeline.
 func (s *ProbeService) PreRun(_ context.Context) error {
 	if s.pipeline == nil {

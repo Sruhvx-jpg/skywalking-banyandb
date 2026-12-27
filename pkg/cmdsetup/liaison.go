@@ -25,6 +25,7 @@ import (
 	"github.com/apache/skywalking-banyandb/api/common"
 	"github.com/apache/skywalking-banyandb/api/data"
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
+	"github.com/apache/skywalking-banyandb/banyand/cloud"
 	"github.com/apache/skywalking-banyandb/banyand/dquery"
 	"github.com/apache/skywalking-banyandb/banyand/liaison/grpc"
 	"github.com/apache/skywalking-banyandb/banyand/liaison/grpc/route"
@@ -118,11 +119,13 @@ func newLiaisonCmd(runners ...run.Unit) *cobra.Command {
 	internalPipeline.SetNodeSchemaStatusRepo(metaSvc)
 	profSvc := observability.NewProfService()
 	httpServer := http.NewServer(grpcServer.GetAuthReloader())
+	cloudSchemaMirrorSvc := cloud.NewSchemaMirrorService(metaSvc)
 	var units []run.Unit
 	units = append(units, runners...)
 	units = append(units,
 		metricSvc,
 		metaSvc,
+		cloudSchemaMirrorSvc,
 		pm,
 		// Stopped before the pipelines and clients below: units stop in this
 		// order, and the final drain sends through the tier-1 client to a

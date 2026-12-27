@@ -109,7 +109,7 @@ func RootCmdFlags(command *cobra.Command) {
 	command.AddCommand(newGroupCmd(), newUseCmd(), newStreamCmd(), newMeasureCmd(), newTopnCmd(),
 		newIndexRuleCmd(), newIndexRuleBindingCmd(), newPropertyCmd(), newTraceCmd(), newQueryCmd(),
 		newHealthCheckCmd(), newAnalyzeCmd(), newAgentCmd(), newAgentToolBridgeCmd(), newDataCmd(),
-		newLifecycleCmd())
+		newLifecycleCmd(), newRestoreCmd())
 	activeRoot = command
 }
 
@@ -166,9 +166,9 @@ func initConfig() {
 	if findErr == nil && (command.Name() == "agent-tool-bridge" || isLifecycleCommand(command)) {
 		return
 	}
-	// The data commands take their settings from flags, plan.yaml and BYDBCTL_* only: they
-	// neither read nor create the config file, so they never look up the home directory.
-	if findErr == nil && isDataCommand(command) {
+	// The data and restore commands take their settings from flags, plan.yaml and BYDBCTL_* only:
+	// they neither read nor create the config file, so they never look up the home directory.
+	if findErr == nil && (isDataCommand(command) || isRestoreCommand(command)) {
 		bindEnvAndFlags()
 		return
 	}
