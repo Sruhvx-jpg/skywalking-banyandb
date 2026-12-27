@@ -28,6 +28,7 @@ import (
 
 	databasev1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/database/v1"
 	modelv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/model/v1"
+	"github.com/apache/skywalking-banyandb/banyand/internal/storage"
 	"github.com/apache/skywalking-banyandb/pkg/cgroups"
 	"github.com/apache/skywalking-banyandb/pkg/encoding"
 	"github.com/apache/skywalking-banyandb/pkg/fs"
@@ -61,10 +62,30 @@ func (tst *tsTable) mergeLoop(merges chan *mergerIntroduction, flusherNotifier w
 				}
 				defer curSnapshot.decRef()
 				if curSnapshot.epoch != epoch {
-					if tst.diskWatermarks != nil && tst.diskWatermarks.PauseCompaction(tst.root) {
-						tst.l.Logger.Warn().Str("root", tst.root).Msg("pausing background compaction: free disk below 20%")
-						ew = flusherNotifier.Add(curSnapshot.epoch, tst.loopCloser.CloseNotify())
-						return ew == nil
+					if tst.diskWatermarks != nil {
+						if obs, obsErr := tst.diskWatermarks.Observe(tst.root); obsErr == nil {
+							if obs.Changed {
+								if obs.State != storage.DiskWatermarkNormal {
+									tst.l.Logger.Warn().
+										Str("root", tst.root).
+										Str("from_state", obs.Prev.String()).
+										Str("to_state", obs.State.String()).
+										Float64("free_percent", obs.FreePercent).
+										Msg("pausing background compaction due to disk watermark")
+								} else {
+									tst.l.Logger.Info().
+										Str("root", tst.root).
+										Str("from_state", obs.Prev.String()).
+										Str("to_state", obs.State.String()).
+										Float64("free_percent", obs.FreePercent).
+										Msg("resuming background compaction after disk watermark recovery")
+								}
+							}
+							if obs.State != storage.DiskWatermarkNormal {
+								ew = flusherNotifier.Add(curSnapshot.epoch, tst.loopCloser.CloseNotify())
+								return ew == nil
+							}
+						}
 					}
 					select {
 					case mergeMaxConcurrencyCh <- struct{}{}:

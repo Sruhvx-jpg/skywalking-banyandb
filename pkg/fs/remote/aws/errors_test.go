@@ -18,15 +18,19 @@
 package aws
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"sync"
 	"testing"
 
 	"github.com/aws/smithy-go"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
+	"github.com/rs/zerolog"
 
 	"github.com/apache/skywalking-banyandb/pkg/fs/remote"
+	"github.com/apache/skywalking-banyandb/pkg/logger"
 )
 
 func TestIsQuotaExceeded(t *testing.T) {
@@ -110,5 +114,105 @@ func TestWrapS3Error(t *testing.T) {
 	otherErr := &smithy.GenericAPIError{Code: "AccessDenied"}
 	if got := wrapS3Error(otherErr); !errors.Is(got, otherErr) || errors.Is(got, remote.ErrQuotaExceeded) || errors.Is(got, remote.ErrAlreadyExists) {
 		t.Fatalf("wrapS3Error(AccessDenied) = %v, want original unwrapped error", got)
+	}
+}
+
+type s3LogRecord struct {
+	fields map[string]any
+	module string
+	level  zerolog.Level
+}
+
+type s3LogSink struct {
+	records []s3LogRecord
+	mu      sync.Mutex
+}
+
+func (s *s3LogSink) Admit(level zerolog.Level, module string, line []byte) {
+	var fields map[string]any
+	_ = json.Unmarshal(line, &fields)
+	s.mu.Lock()
+	s.records = append(s.records, s3LogRecord{module: module, level: level, fields: fields})
+	s.mu.Unlock()
+}
+
+func (s *s3LogSink) matching(module string) []s3LogRecord {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []s3LogRecord
+	for _, r := range s.records {
+		if r.module == module {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func TestS3FSCruiseLogging(t *testing.T) {
+	sink := &s3LogSink{}
+	detach := logger.AttachNativeSink(sink)
+	if err := logger.Init(logger.Logging{
+		Env:   "prod",
+		Level: "info",
+		Native: logger.NativeLogging{
+			Enabled: true,
+			Level:   "info",
+			TTLDays: 7,
+		},
+	}); err != nil {
+		t.Fatalf("logger.Init: %v", err)
+	}
+	t.Cleanup(func() {
+		detach()
+		_ = logger.Init(logger.Logging{Env: "prod", Level: "info"})
+	})
+
+	fs := &s3FS{bucket: "banyandb-cold", l: logger.GetLogger("remote", "s3")}
+
+	// Normal requests remain completely silent.
+	if err := fs.handleError("Upload", nil); err != nil {
+		t.Fatalf("handleError(nil) = %v", err)
+	}
+	if got := sink.matching("REMOTE.S3"); len(got) != 0 {
+		t.Fatalf("expected 0 logs on normal request, got %d", len(got))
+	}
+
+	// Quota / 507 emits Error with target, operation, status_code, and error.
+	quotaErr := &smithyhttp.ResponseError{
+		Response: &smithyhttp.Response{Response: &http.Response{StatusCode: http.StatusInsufficientStorage}},
+		Err:      &smithy.GenericAPIError{Code: "XMinioStorageFull"},
+	}
+	if err := fs.handleError("Upload", quotaErr); !errors.Is(err, remote.ErrQuotaExceeded) {
+		t.Fatalf("expected ErrQuotaExceeded, got %v", err)
+	}
+	records := sink.matching("REMOTE.S3")
+	if len(records) != 1 || records[0].level != zerolog.ErrorLevel {
+		t.Fatalf("expected 1 Error record, got %+v", records)
+	}
+	if records[0].fields["target"] != "banyandb-cold" || records[0].fields["operation"] != "Upload" || records[0].fields["status_code"] != float64(http.StatusInsufficientStorage) {
+		t.Fatalf("unexpected quota log fields: %+v", records[0].fields)
+	}
+
+	// Rate-limit emits Warn once on transition, stays quiet on repeated 429/503, and re-arms after recovery.
+	rateErr := &smithyhttp.ResponseError{
+		Response: &smithyhttp.Response{Response: &http.Response{StatusCode: http.StatusTooManyRequests}},
+		Err:      &smithy.GenericAPIError{Code: "SlowDown"},
+	}
+	_ = fs.handleError("Stat", rateErr)
+	_ = fs.handleError("Stat", rateErr)
+	records = sink.matching("REMOTE.S3")
+	if len(records) != 2 || records[1].level != zerolog.WarnLevel {
+		t.Fatalf("expected single transition Warn for repeated 429, got %d records", len(records))
+	}
+	if records[1].fields["operation"] != "Stat" || records[1].fields["status_code"] != float64(http.StatusTooManyRequests) {
+		t.Fatalf("unexpected rate-limit log fields: %+v", records[1].fields)
+	}
+
+	// Recovery resets rate-limit alert so next episode warns again.
+	_ = fs.handleError("Stat", nil)
+	_ = fs.handleError("Download", rateErr)
+	records = sink.matching("REMOTE.S3")
+	if len(records) != 3 || records[2].fields["operation"] != "Download" {
+		t.Fatalf("expected re-armed Warn after recovery, got %d records", len(records))
 	}
 }

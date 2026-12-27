@@ -32,6 +32,7 @@ import (
 
 	"github.com/benbjohnson/clock"
 	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 	grpc_validator "github.com/grpc-ecosystem/go-grpc-middleware/v2/interceptors/validator"
 	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 	"github.com/pkg/errors"
@@ -100,6 +101,7 @@ type lifecycleService struct {
 	lastRunSuccess       meter.Gauge
 	metadata             metadata.Repo
 	l                    *logger.Logger
+	cloudL               *logger.Logger
 	clusterStateMgr      *clusterStateManager
 	stopMetricsKeeper    func()
 	sch                  *timestamp.Scheduler
@@ -138,6 +140,7 @@ type lifecycleService struct {
 	s3Endpoint           string
 	cloudFSFactory       func(ctx context.Context, cs *commonv1.CloudStorage) (remote.FS, error)
 	cloudMonitor         *cloudTransferMonitor
+	diskWatermarks       *storage.DiskWatermarks
 	orphanCfg            orphanConfig
 	localNodeMD          schema.Metadata
 	samplingHost         samplingHostConfig
@@ -321,6 +324,8 @@ func (l *lifecycleService) orphanConfigFor(catalogRoot string) orphanConfig {
 // PreRun initializes the lifecycle service and its embedded server.
 func (l *lifecycleService) PreRun(_ context.Context) error {
 	l.l = logger.GetLogger("lifecycle")
+	l.cloudL = l.l.Named("cloud-offload")
+	l.diskWatermarks = storage.NewDiskWatermarks()
 
 	// Safe to call With() here: the metrics registry is registered earlier in the
 	// group, so its PreRun (which builds the provider) has already run.
@@ -329,7 +334,7 @@ func (l *lifecycleService) PreRun(_ context.Context) error {
 	l.cyclesTotal = lifecycleScope.NewCounter("cycles_total", cycleLabels...)
 	l.lastRunTimestamp = lifecycleScope.NewGauge("last_run_timestamp_seconds", cycleLabels...)
 	l.lastRunSuccess = lifecycleScope.NewGauge("last_run_success", cycleLabels...)
-	l.cloudMonitor = newCloudTransferMonitor(newCloudOffloadMetrics(l.omr), l.l)
+	l.cloudMonitor = newCloudTransferMonitor(newCloudOffloadMetrics(l.omr), l.cloudL)
 	if l.schedule != "" && l.lifecycleTLS {
 		var err error
 		l.tlsReloader, err = pkgtls.NewReloader(l.lifecycleCertFile, l.lifecycleKeyFile, l.l)
@@ -432,6 +437,7 @@ func (l *lifecycleService) startMetricsNodeKeeper() {
 
 func (l *lifecycleService) Serve() run.StopNotify {
 	l.l = logger.GetLogger("lifecycle")
+	l.cloudL = l.l.Named("cloud-offload")
 	l.stopCh = make(chan struct{})
 
 	// Register the co-located data node for native metrics and keep it active.
@@ -1219,13 +1225,16 @@ func (l *lifecycleService) loadCloudGroupsIndex(ctx context.Context) *cloud.Grou
 	if l.metadata != nil {
 		lister = l.metadata.GroupRegistry()
 	}
+	opID := uuid.NewString()
+	start := time.Now()
+	idxLogger := logger.GetLogger("cloud", "index")
 	idx, rebuilt, err := cloud.LoadOrRebuildIndex(ctx, l.cloudGroupsIndexPath, lister)
 	if err != nil {
-		l.l.Warn().Err(err).Str("path", l.cloudGroupsIndexPath).Msg("failed to load cloud_groups_index.json")
+		idxLogger.Error().Str("op_id", opID).Str("path", l.cloudGroupsIndexPath).Dur("duration", time.Since(start)).Err(err).Msg("failed to load cloud groups index")
 		return nil
 	}
 	if rebuilt {
-		l.l.Warn().Str("path", l.cloudGroupsIndexPath).Int("entries", len(idx.Groups)).Msg("rebuilt cloud_groups_index.json from metadata")
+		idxLogger.Info().Str("op_id", opID).Str("path", l.cloudGroupsIndexPath).Int("entries", len(idx.Groups)).Dur("duration", time.Since(start)).Msg("rebuilt cloud groups index from metadata")
 	}
 	return idx
 }
@@ -1277,13 +1286,11 @@ func (l *lifecycleService) processStreamGroup(ctx context.Context, g *commonv1.G
 	}
 
 	if group.CloudStorage != nil {
-		segmentSuffixes, offloadErr := l.offloadGroupToCloud(ctx, group, streamDir, tr)
-		if offloadErr != nil {
-			l.l.Error().Err(offloadErr).Msgf("failed to offload stream group %s to cloud storage", g.Metadata.Name)
+		ok := l.processCloudGroup(ctx, group, streamDir, tr, func(suffixes []string) bool {
+			return l.deleteExpiredStreamSegments(ctx, g, suffixes, progress)
+		})
+		if !ok {
 			return
-		}
-		if l.pruneLocalReplicas && len(segmentSuffixes) > 0 {
-			l.deleteExpiredStreamSegments(ctx, g, segmentSuffixes, progress)
 		}
 		progress.MarkGroupCompleted(g.Metadata.Name)
 		return
@@ -1369,10 +1376,10 @@ func (l *lifecycleService) calculateTTLDuration(ttl storage.IntervalRule) time.D
 	}
 }
 
-func (l *lifecycleService) deleteExpiredStreamSegments(ctx context.Context, g *commonv1.Group, segmentSuffixes []string, progress *Progress) {
+func (l *lifecycleService) deleteExpiredStreamSegments(ctx context.Context, g *commonv1.Group, segmentSuffixes []string, progress *Progress) bool {
 	if progress.IsStreamGroupDeleted(g.Metadata.Name) {
 		l.l.Info().Msgf("skipping already deleted stream group segments: %s", g.Metadata.Name)
-		return
+		return true
 	}
 
 	resp, err := snapshot.Conn(l.gRPCAddr, l.enableTLS, l.insecure, l.cert, func(conn *grpclib.ClientConn) (*streamv1.DeleteExpiredSegmentsResponse, error) {
@@ -1384,12 +1391,13 @@ func (l *lifecycleService) deleteExpiredStreamSegments(ctx context.Context, g *c
 	})
 	if err != nil {
 		l.l.Error().Err(err).Msgf("failed to delete expired segments in group %s, segments: %s", g.Metadata.Name, segmentSuffixes)
-		return
+		return false
 	}
 
 	l.l.Info().Msgf("deleted %d expired segments in group %s, segments: %s", resp.Deleted, g.Metadata.Name, segmentSuffixes)
 	progress.MarkStreamGroupDeleted(g.Metadata.Name)
 	progress.Save(l.progressFilePath, l.l)
+	return true
 }
 
 func (l *lifecycleService) processMeasureGroup(ctx context.Context, g *commonv1.Group, measureDir string,
@@ -1412,13 +1420,11 @@ func (l *lifecycleService) processMeasureGroup(ctx context.Context, g *commonv1.
 	}
 
 	if group.CloudStorage != nil {
-		segmentSuffixes, offloadErr := l.offloadGroupToCloud(ctx, group, measureDir, tr)
-		if offloadErr != nil {
-			l.l.Error().Err(offloadErr).Msgf("failed to offload measure group %s to cloud storage", g.Metadata.Name)
+		ok := l.processCloudGroup(ctx, group, measureDir, tr, func(suffixes []string) bool {
+			return l.deleteExpiredMeasureSegments(ctx, g, suffixes, progress)
+		})
+		if !ok {
 			return
-		}
-		if l.pruneLocalReplicas && len(segmentSuffixes) > 0 {
-			l.deleteExpiredMeasureSegments(ctx, g, segmentSuffixes, progress)
 		}
 		progress.MarkGroupCompleted(g.Metadata.Name)
 		progress.Save(l.progressFilePath, l.l)
@@ -1467,10 +1473,10 @@ func (l *lifecycleService) processMeasureGroupFileBased(ctx context.Context, g *
 	return segmentSuffixes, nil
 }
 
-func (l *lifecycleService) deleteExpiredMeasureSegments(ctx context.Context, g *commonv1.Group, segmentSuffixes []string, progress *Progress) {
+func (l *lifecycleService) deleteExpiredMeasureSegments(ctx context.Context, g *commonv1.Group, segmentSuffixes []string, progress *Progress) bool {
 	if progress.IsMeasureGroupDeleted(g.Metadata.Name) {
 		l.l.Info().Msgf("skipping already deleted measure group segments: %s", g.Metadata.Name)
-		return
+		return true
 	}
 
 	resp, err := snapshot.Conn(l.gRPCAddr, l.enableTLS, l.insecure, l.cert, func(conn *grpclib.ClientConn) (*measurev1.DeleteExpiredSegmentsResponse, error) {
@@ -1482,18 +1488,19 @@ func (l *lifecycleService) deleteExpiredMeasureSegments(ctx context.Context, g *
 	})
 	if err != nil {
 		l.l.Error().Err(err).Msgf("failed to delete expired segments in group %s, suffixes: %s", g.Metadata.Name, segmentSuffixes)
-		return
+		return false
 	}
 
 	l.l.Info().Msgf("deleted %d expired segments in group %s, suffixes: %s", resp.Deleted, g.Metadata.Name, segmentSuffixes)
 	progress.MarkMeasureGroupDeleted(g.Metadata.Name)
 	progress.Save(l.progressFilePath, l.l)
+	return true
 }
 
-func (l *lifecycleService) deleteExpiredTraceSegments(ctx context.Context, g *commonv1.Group, segmentSuffixes []string, progress *Progress) {
+func (l *lifecycleService) deleteExpiredTraceSegments(ctx context.Context, g *commonv1.Group, segmentSuffixes []string, progress *Progress) bool {
 	if progress.IsTraceGroupDeleted(g.Metadata.Name) {
 		l.l.Info().Msgf("skipping already deleted trace group segments: %s", g.Metadata.Name)
-		return
+		return true
 	}
 
 	resp, err := snapshot.Conn(l.gRPCAddr, l.enableTLS, l.insecure, l.cert, func(conn *grpclib.ClientConn) (*tracev1.DeleteExpiredSegmentsResponse, error) {
@@ -1505,12 +1512,13 @@ func (l *lifecycleService) deleteExpiredTraceSegments(ctx context.Context, g *co
 	})
 	if err != nil {
 		l.l.Error().Err(err).Msgf("failed to delete expired segments in group %s, suffixes: %s", g.Metadata.Name, segmentSuffixes)
-		return
+		return false
 	}
 
 	l.l.Info().Msgf("deleted %d expired segments in group %s, suffixes: %s", resp.Deleted, g.Metadata.Name, segmentSuffixes)
 	progress.MarkTraceGroupDeleted(g.Metadata.Name)
 	progress.Save(l.progressFilePath, l.l)
+	return true
 }
 
 func (l *lifecycleService) processTraceGroup(ctx context.Context, g *commonv1.Group, traceDir string,
@@ -1537,13 +1545,11 @@ func (l *lifecycleService) processTraceGroup(ctx context.Context, g *commonv1.Gr
 	}
 
 	if group.CloudStorage != nil {
-		segmentSuffixes, offloadErr := l.offloadGroupToCloud(ctx, group, traceDir, tr)
-		if offloadErr != nil {
-			l.l.Error().Err(offloadErr).Msgf("failed to offload trace group %s to cloud storage", g.Metadata.Name)
+		ok := l.processCloudGroup(ctx, group, traceDir, tr, func(suffixes []string) bool {
+			return l.deleteExpiredTraceSegments(ctx, g, suffixes, progress)
+		})
+		if !ok {
 			return
-		}
-		if l.pruneLocalReplicas && len(segmentSuffixes) > 0 {
-			l.deleteExpiredTraceSegments(ctx, g, segmentSuffixes, progress)
 		}
 		progress.MarkGroupCompleted(g.Metadata.Name)
 		progress.Save(l.progressFilePath, l.l)

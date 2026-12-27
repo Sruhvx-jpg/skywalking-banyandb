@@ -78,4 +78,46 @@ func TestDiskWatermarks(t *testing.T) {
 		require.LessOrEqual(t, pct, 100.0)
 		require.Greater(t, freeBytes, uint64(0))
 	})
+
+	t.Run("observe_tracks_state_transitions_without_steady_state_noise", func(t *testing.T) {
+		free := uint64(500)
+		w := NewDiskWatermarks().WithUsageFunc(func(string) (DiskUsageStats, error) {
+			return DiskUsageStats{TotalBytes: 1000, FreeBytes: free}, nil
+		})
+
+		obs, err := w.Observe("/data")
+		require.NoError(t, err)
+		require.Equal(t, DiskWatermarkNormal, obs.State)
+		require.False(t, obs.Changed)
+
+		// Drop below 20%: transition Normal -> CompactionPaused.
+		free = 150
+		obs, err = w.Observe("/data")
+		require.NoError(t, err)
+		require.True(t, obs.Changed)
+		require.Equal(t, DiskWatermarkNormal, obs.Prev)
+		require.Equal(t, DiskWatermarkCompactionPaused, obs.State)
+
+		// Steady-state below 20%: no transition.
+		obs, err = w.Observe("/data")
+		require.NoError(t, err)
+		require.False(t, obs.Changed)
+		require.Equal(t, DiskWatermarkCompactionPaused, obs.State)
+
+		// Drop below 5%: transition CompactionPaused -> IngestionRejected.
+		free = 40
+		obs, err = w.Observe("/data")
+		require.NoError(t, err)
+		require.True(t, obs.Changed)
+		require.Equal(t, DiskWatermarkCompactionPaused, obs.Prev)
+		require.Equal(t, DiskWatermarkIngestionRejected, obs.State)
+
+		// Recover above 20%: transition IngestionRejected -> Normal.
+		free = 400
+		obs, err = w.Observe("/data")
+		require.NoError(t, err)
+		require.True(t, obs.Changed)
+		require.Equal(t, DiskWatermarkIngestionRejected, obs.Prev)
+		require.Equal(t, DiskWatermarkNormal, obs.State)
+	})
 }

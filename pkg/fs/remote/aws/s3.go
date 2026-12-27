@@ -24,6 +24,7 @@ import (
 	"io"
 	"path"
 	"strings"
+	"sync"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -35,16 +36,20 @@ import (
 
 	"github.com/apache/skywalking-banyandb/pkg/fs/remote"
 	config2 "github.com/apache/skywalking-banyandb/pkg/fs/remote/config"
+	"github.com/apache/skywalking-banyandb/pkg/logger"
 )
 
 // todo: Maybe we can bring in minio, oss
 type s3FS struct {
 	client            *s3.Client
 	transferClient    *transfermanager.Client
+	l                 *logger.Logger
 	bucket            string
 	basePath          string
 	checksumAlgorithm types.ChecksumAlgorithm
 	storageClass      types.StorageClass
+	rateLimitMu       sync.Mutex
+	rateLimited       bool
 }
 
 var _ remote.StatFS = (*s3FS)(nil)
@@ -76,6 +81,7 @@ func NewFSWithContext(ctx context.Context, path string, userConfig *config2.FsCo
 	fs := &s3FS{
 		client:            client,
 		transferClient:    newTransferClient(client),
+		l:                 logger.GetLogger("remote", "s3"),
 		bucket:            bucket,
 		basePath:          basePath,
 		checksumAlgorithm: types.ChecksumAlgorithmCrc32c,
@@ -155,6 +161,49 @@ func (s *s3FS) getFullPath(p string) string {
 	return path.Join(s.basePath, p)
 }
 
+func (s *s3FS) logger() *logger.Logger {
+	if s.l != nil {
+		return s.l
+	}
+	return logger.GetLogger("remote", "s3")
+}
+
+func (s *s3FS) handleError(operation string, err error) error {
+	if err == nil {
+		s.rateLimitMu.Lock()
+		s.rateLimited = false
+		s.rateLimitMu.Unlock()
+		return nil
+	}
+	wrapped := wrapS3Error(err)
+	statusCode := httpStatusCode(err)
+	if isQuotaExceeded(err) {
+		s.logger().Error().
+			Str("target", s.bucket).
+			Str("operation", operation).
+			Int("status_code", statusCode).
+			Err(wrapped).
+			Msg("remote s3 quota exceeded")
+		return wrapped
+	}
+	if isRateLimited(err) {
+		s.rateLimitMu.Lock()
+		shouldAlert := !s.rateLimited
+		s.rateLimited = true
+		s.rateLimitMu.Unlock()
+		if shouldAlert {
+			s.logger().Warn().
+				Str("target", s.bucket).
+				Str("operation", operation).
+				Int("status_code", statusCode).
+				Err(wrapped).
+				Msg("remote s3 rate-limited")
+		}
+		return wrapped
+	}
+	return wrapped
+}
+
 func (s *s3FS) Stat(ctx context.Context, path string) (remote.ObjectInfo, error) {
 	key := s.getFullPath(path)
 
@@ -164,8 +213,9 @@ func (s *s3FS) Stat(ctx context.Context, path string) (remote.ObjectInfo, error)
 		ChecksumMode: types.ChecksumModeEnabled,
 	})
 	if err != nil {
-		return remote.ObjectInfo{}, wrapS3Error(err)
+		return remote.ObjectInfo{}, s.handleError("Stat", err)
 	}
+	_ = s.handleError("Stat", nil)
 
 	return remote.ObjectInfo{
 		Size:           aws.ToInt64(resp.ContentLength),
@@ -182,8 +232,9 @@ func (s *s3FS) Download(ctx context.Context, path string) (io.ReadCloser, error)
 		ChecksumMode: types.ChecksumModeEnabled,
 	})
 	if err != nil {
-		return nil, err
+		return nil, s.handleError("Download", err)
 	}
+	_ = s.handleError("Download", nil)
 	return resp.Body, nil
 }
 
@@ -199,7 +250,7 @@ func (s *s3FS) List(ctx context.Context, prefix string) ([]string, error) {
 	for paginator.HasMorePages() {
 		page, err := paginator.NextPage(ctx)
 		if err != nil {
-			return nil, err
+			return nil, s.handleError("List", err)
 		}
 
 		for _, obj := range page.Contents {
@@ -210,6 +261,7 @@ func (s *s3FS) List(ctx context.Context, prefix string) ([]string, error) {
 			files = append(files, key)
 		}
 	}
+	_ = s.handleError("List", nil)
 	return files, nil
 }
 
@@ -219,7 +271,7 @@ func (s *s3FS) Delete(ctx context.Context, path string) error {
 		Bucket: aws.String(s.bucket),
 		Key:    aws.String(key),
 	})
-	return err
+	return s.handleError("Delete", err)
 }
 
 func (s *s3FS) Close() error {

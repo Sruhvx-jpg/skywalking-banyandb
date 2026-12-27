@@ -77,6 +77,8 @@ type cloudTransferMonitor struct {
 	lowSpeedSince      time.Time
 	quotaCooldown      time.Duration
 	mu                 sync.Mutex
+	throttleActive     bool
+	lowSpeedActive     bool
 }
 
 func newCloudTransferMonitor(metrics *cloudOffloadMetrics, l *logger.Logger) *cloudTransferMonitor {
@@ -107,7 +109,7 @@ func (m *cloudTransferMonitor) checkCooldown(target, group string) error {
 	return nil
 }
 
-func (m *cloudTransferMonitor) recordUpload(target, group string, uploadedBytes int64, dur time.Duration, err error) (lowSpeedWarn, throttleWarn bool) {
+func (m *cloudTransferMonitor) recordUpload(opID, target, group, segment string, uploadedBytes int64, dur time.Duration, err error) (lowSpeedWarn, throttleWarn bool) {
 	if m == nil {
 		return false, false
 	}
@@ -121,8 +123,14 @@ func (m *cloudTransferMonitor) recordUpload(target, group string, uploadedBytes 
 			m.metrics.remoteQuotaExceededTotal.Inc(1, target, group)
 		}
 		if m.l != nil {
-			m.l.Error().Err(err).Str("target", target).Str("group", group).
-				Dur("cooldown", m.quotaCooldown).Msg("cloud storage quota exceeded; tripping cooldown circuit breaker")
+			m.l.Error().
+				Str("op_id", opID).
+				Str("target", target).
+				Str("group", group).
+				Str("segment", segment).
+				Dur("cooldown", m.quotaCooldown).
+				Err(err).
+				Msg("cloud storage quota exceeded; tripping cooldown circuit breaker")
 		}
 		return false, false
 	}
@@ -145,11 +153,21 @@ func (m *cloudTransferMonitor) recordUpload(target, group string, uploadedBytes 
 
 	if len(m.samples) > 0 && float64(throttledCount)/float64(len(m.samples)) > cloudThrottleRatioLimit {
 		throttleWarn = true
-		if m.l != nil {
-			m.l.Warn().Str("target", target).Str("group", group).
-				Int("throttled", throttledCount).Int("total", len(m.samples)).
-				Msg("cloud upload throttling ratio exceeded 5% over 1m window")
+		if !m.throttleActive {
+			m.throttleActive = true
+			if m.l != nil {
+				m.l.Warn().
+					Str("op_id", opID).
+					Str("target", target).
+					Str("group", group).
+					Str("segment", segment).
+					Int("throttled", throttledCount).
+					Int("total", len(m.samples)).
+					Msg("cloud upload throttling ratio exceeded 5% over 1m window")
+			}
 		}
+	} else {
+		m.throttleActive = false
 	}
 
 	if err == nil && dur > 0 {
@@ -160,20 +178,28 @@ func (m *cloudTransferMonitor) recordUpload(target, group string, uploadedBytes 
 			}
 			if now.Sub(m.lowSpeedSince) >= cloudLowSpeedWindow {
 				lowSpeedWarn = true
-				if m.l != nil {
-					m.l.Warn().Str("target", target).Str("group", group).
-						Float64("bytes_per_sec", bps).
-						Msg("cloud upload throughput stayed below 2 MB/s for 30s")
+				if !m.lowSpeedActive {
+					m.lowSpeedActive = true
+					if m.l != nil {
+						m.l.Warn().
+							Str("op_id", opID).
+							Str("target", target).
+							Str("group", group).
+							Str("segment", segment).
+							Float64("bytes_per_sec", bps).
+							Msg("cloud upload throughput stayed below 2 MB/s for 30s")
+					}
 				}
 			}
 		} else {
 			m.lowSpeedSince = time.Time{}
+			m.lowSpeedActive = false
 		}
 	}
 	return lowSpeedWarn, throttleWarn
 }
 
-func (m *cloudTransferMonitor) recordSegmentSLA(group string, uploadDur, segInterval time.Duration) bool {
+func (m *cloudTransferMonitor) recordSegmentSLA(opID, group, segment string, uploadDur, segInterval time.Duration) bool {
 	if m == nil || segInterval <= 0 || uploadDur <= segInterval {
 		return false
 	}
@@ -181,8 +207,12 @@ func (m *cloudTransferMonitor) recordSegmentSLA(group string, uploadDur, segInte
 		m.metrics.uploadSLABreachTotal.Inc(1, group)
 	}
 	if m.l != nil {
-		m.l.Error().Str("group", group).
-			Dur("upload_duration", uploadDur).Dur("segment_interval", segInterval).
+		m.l.Error().
+			Str("op_id", opID).
+			Str("group", group).
+			Str("segment", segment).
+			Dur("duration", uploadDur).
+			Dur("segment_interval", segInterval).
 			Msg("cloud upload duration breached segment interval SLA")
 	}
 	return true

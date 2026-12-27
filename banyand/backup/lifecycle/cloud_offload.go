@@ -29,12 +29,15 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/apache/skywalking-banyandb/api/common"
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
 	"github.com/apache/skywalking-banyandb/banyand/internal/storage"
 	"github.com/apache/skywalking-banyandb/pkg/fs/remote"
 	remoteaws "github.com/apache/skywalking-banyandb/pkg/fs/remote/aws"
 	remoteconfig "github.com/apache/skywalking-banyandb/pkg/fs/remote/config"
+	"github.com/apache/skywalking-banyandb/pkg/logger"
 	"github.com/apache/skywalking-banyandb/pkg/timestamp"
 )
 
@@ -58,11 +61,31 @@ type cloudOffloader struct {
 
 type shardOffloadTarget struct {
 	group         *GroupConfig
+	opID          string
 	segmentSuffix string
 	segmentDir    string
 	shardDir      string
 	snapshotID    string
 	shardID       uint32
+}
+
+type shardOffloadStats struct {
+	partsIn  int
+	partsOut int
+	files    int
+	bytes    int64
+}
+
+type segmentOffloadResult struct {
+	opID     string
+	suffix   string
+	segment  string
+	shards   int
+	partsIn  int
+	partsOut int
+	files    int
+	bytes    int64
+	duration time.Duration
 }
 
 type cloudUploadItem struct {
@@ -98,48 +121,77 @@ func newCloudOffloader(cloudFS remote.FS, cfg cloudOffloadConfig) (*cloudOffload
 }
 
 func (o *cloudOffloader) offloadSegment(ctx context.Context, group *GroupConfig, segmentSuffix, segmentDir, snapshotID string) error {
+	_, err := o.offloadSegmentWithStats(ctx, uuid.NewString(), group, segmentSuffix, segmentDir, snapshotID)
+	return err
+}
+
+func (o *cloudOffloader) offloadSegmentWithStats(
+	ctx context.Context,
+	opID string,
+	group *GroupConfig,
+	segmentSuffix string,
+	segmentDir string,
+	snapshotID string,
+) (segmentOffloadResult, error) {
+	start := time.Now()
+	res := segmentOffloadResult{
+		opID:    opID,
+		suffix:  segmentSuffix,
+		segment: "seg-" + segmentSuffix,
+	}
 	if group.SelfNodeID == "" {
-		return fmt.Errorf("cannot offload group %s segment %s: self node ID is empty", group.Metadata.Name, segmentSuffix)
+		res.duration = time.Since(start)
+		return res, fmt.Errorf("cannot offload group %s segment %s: self node ID is empty", group.Metadata.Name, segmentSuffix)
 	}
 	shards, err := listSegmentShards(segmentDir)
 	if err != nil {
-		return err
+		res.duration = time.Since(start)
+		return res, err
 	}
+	res.shards = len(shards)
 	for _, sh := range shards {
 		target := shardOffloadTarget{
 			group:         group,
+			opID:          opID,
 			segmentSuffix: segmentSuffix,
 			segmentDir:    segmentDir,
 			shardDir:      sh.dir,
 			snapshotID:    snapshotID,
 			shardID:       sh.id,
 		}
-		if err := o.offloadShard(ctx, target); err != nil {
-			return err
+		stats, shardErr := o.offloadShard(ctx, target)
+		if shardErr != nil {
+			res.duration = time.Since(start)
+			return res, shardErr
 		}
+		res.partsIn += stats.partsIn
+		res.partsOut += stats.partsOut
+		res.files += stats.files
+		res.bytes += stats.bytes
 	}
-	return nil
+	res.duration = time.Since(start)
+	return res, nil
 }
 
-func (o *cloudOffloader) offloadShard(ctx context.Context, target shardOffloadTarget) error {
+func (o *cloudOffloader) offloadShard(ctx context.Context, target shardOffloadTarget) (shardOffloadStats, error) {
 	group := target.group
 	replicaPrefix := buildReplicaPrefix(group.Catalog, group.Metadata.Name, target.segmentSuffix, target.shardID, group.SelfNodeID)
 
 	committed, err := o.isShardCommitted(ctx, replicaPrefix)
 	if err != nil {
-		return err
+		return shardOffloadStats{}, err
 	}
 	if committed {
-		return nil
+		return shardOffloadStats{}, nil
 	}
 
-	items, partNames, cleanup, err := collectShardUploadItems(ctx, group.Catalog, target.segmentDir, target.shardDir, o.scratchDir, o.preUploadCompact)
+	items, partNames, partsIn, cleanup, err := collectShardUploadItems(ctx, group.Catalog, target.segmentDir, target.shardDir, o.scratchDir, o.preUploadCompact)
 	if err != nil {
-		return err
+		return shardOffloadStats{}, err
 	}
 	defer cleanup()
 	if len(items) == 0 {
-		return nil
+		return shardOffloadStats{}, nil
 	}
 
 	progressPath := o.progressFilePath(group.Metadata.Name, target.segmentSuffix, target.shardID)
@@ -152,6 +204,10 @@ func (o *cloudOffloader) offloadShard(ctx context.Context, target shardOffloadTa
 		CompletedFiles: make(map[string]cloudUploadedFile, len(items)),
 	}
 
+	stats := shardOffloadStats{
+		partsIn:  partsIn,
+		partsOut: len(partNames),
+	}
 	manifestFiles := make([]cloudManifestFile, 0, len(items))
 	for i, item := range items {
 		progress.Current = item.RelPath
@@ -160,13 +216,15 @@ func (o *cloudOffloader) offloadShard(ctx context.Context, target shardOffloadTa
 			progress.UpNext = items[i+1].RelPath
 		}
 
-		uploaded, uploadErr := o.uploadAndVerifyFile(ctx, group.CloudStorage.GetTarget(), group.Metadata.Name, item.LocalPath, replicaPrefix+item.RelPath)
+		uploaded, uploadErr := o.uploadAndVerifyFile(ctx, target.opID, group.CloudStorage.GetTarget(), group.Metadata.Name, "seg-"+target.segmentSuffix, item.LocalPath, replicaPrefix+item.RelPath)
 		if uploadErr != nil {
-			return uploadErr
+			return shardOffloadStats{}, uploadErr
 		}
+		stats.files++
+		stats.bytes += uploaded.Size
 		progress.CompletedFiles[item.RelPath] = uploaded
 		if saveErr := saveCloudOffloadProgress(progressPath, progress); saveErr != nil {
-			return saveErr
+			return shardOffloadStats{}, saveErr
 		}
 		manifestFiles = append(manifestFiles, cloudManifestFile{
 			Path:           item.RelPath,
@@ -188,9 +246,12 @@ func (o *cloudOffloader) offloadShard(ctx context.Context, target shardOffloadTa
 		Files:          manifestFiles,
 	}
 	if err := commitReplicaManifest(ctx, o.fs, replicaPrefix+"manifests/"+target.snapshotID+".snp", manifest); err != nil {
-		return err
+		return shardOffloadStats{}, err
 	}
-	return deleteCloudOffloadProgress(progressPath)
+	if err := deleteCloudOffloadProgress(progressPath); err != nil {
+		return shardOffloadStats{}, err
+	}
+	return stats, nil
 }
 
 func (o *cloudOffloader) isShardCommitted(ctx context.Context, replicaPrefix string) (bool, error) {
@@ -201,7 +262,7 @@ func (o *cloudOffloader) isShardCommitted(ctx context.Context, replicaPrefix str
 	return len(manifests) > 0, nil
 }
 
-func (o *cloudOffloader) uploadAndVerifyFile(ctx context.Context, targetName, groupName, localPath, remoteKey string) (cloudUploadedFile, error) {
+func (o *cloudOffloader) uploadAndVerifyFile(ctx context.Context, opID, targetName, groupName, segment, localPath, remoteKey string) (cloudUploadedFile, error) {
 	localSize, localCRC, err := computeFileCRC32C(localPath)
 	if err != nil {
 		return cloudUploadedFile{}, fmt.Errorf("compute CRC32C for %q: %w", localPath, err)
@@ -215,7 +276,7 @@ func (o *cloudOffloader) uploadAndVerifyFile(ctx context.Context, targetName, gr
 	uploadDur := time.Since(start)
 	_ = f.Close()
 	if o.monitor != nil {
-		o.monitor.recordUpload(targetName, groupName, localSize, uploadDur, uploadErr)
+		o.monitor.recordUpload(opID, targetName, groupName, segment, localSize, uploadDur, uploadErr)
 	}
 	if uploadErr != nil {
 		return cloudUploadedFile{}, fmt.Errorf("upload %q: %w", remoteKey, uploadErr)
@@ -294,7 +355,7 @@ func collectShardUploadItems(
 	shardDir string,
 	scratchDir string,
 	preUploadCompact bool,
-) ([]cloudUploadItem, []string, func(), error) {
+) ([]cloudUploadItem, []string, int, func(), error) {
 	noop := func() {}
 	var items []cloudUploadItem
 
@@ -304,22 +365,23 @@ func collectShardUploadItems(
 	}
 
 	if err := collectDirFiles(filepath.Join(segmentDir, "sidx"), "sidx", &items); err != nil {
-		return nil, nil, noop, err
+		return nil, nil, 0, noop, err
 	}
 	if err := collectDirFiles(filepath.Join(shardDir, "sidx"), "shard_sidx", &items); err != nil {
-		return nil, nil, noop, err
+		return nil, nil, 0, noop, err
 	}
 	if err := collectDirFiles(filepath.Join(shardDir, "idx"), "idx", &items); err != nil {
-		return nil, nil, noop, err
+		return nil, nil, 0, noop, err
 	}
 
 	partDirs, err := listShardPartDirs(shardDir)
 	if err != nil {
-		return nil, nil, noop, err
+		return nil, nil, 0, noop, err
 	}
+	partsIn := len(partDirs)
 	effectiveParts, cleanup, err := compactShardParts(ctx, catalog, partDirs, scratchDir, preUploadCompact)
 	if err != nil {
-		return nil, nil, noop, err
+		return nil, nil, 0, noop, err
 	}
 
 	partNames := make([]string, 0, len(effectiveParts))
@@ -328,13 +390,13 @@ func collectShardUploadItems(
 		partNames = append(partNames, partName)
 		if err := collectDirFiles(partDir, "parts/"+partName, &items); err != nil {
 			cleanup()
-			return nil, nil, noop, err
+			return nil, nil, 0, noop, err
 		}
 	}
 
 	sort.Strings(partNames)
 	sort.Slice(items, func(i, j int) bool { return items[i].RelPath < items[j].RelPath })
-	return items, partNames, cleanup, nil
+	return items, partNames, partsIn, cleanup, nil
 }
 
 func listShardPartDirs(shardDir string) ([]string, error) {
@@ -429,12 +491,133 @@ func (l *lifecycleService) openCloudFS(ctx context.Context, cs *commonv1.CloudSt
 	})
 }
 
+func (l *lifecycleService) cloudLogger() *logger.Logger {
+	if l.cloudL != nil {
+		return l.cloudL
+	}
+	if l.l != nil {
+		return l.l.Named("cloud-offload")
+	}
+	return logger.GetLogger("lifecycle", "cloud-offload")
+}
+
+func (l *lifecycleService) cloudDiskWatermarks() *storage.DiskWatermarks {
+	if l.diskWatermarks != nil {
+		return l.diskWatermarks
+	}
+	return storage.NewDiskWatermarks()
+}
+
+func (l *lifecycleService) observeCloudDiskWatermark(opID string, group *GroupConfig, dir string) uint64 {
+	obs, err := l.cloudDiskWatermarks().Observe(dir)
+	if err != nil {
+		return 0
+	}
+	if !obs.Changed {
+		return obs.FreeBytes
+	}
+	cl := l.cloudLogger()
+	if obs.State != storage.DiskWatermarkNormal {
+		cl.Warn().
+			Str("op_id", opID).
+			Str("group", group.Metadata.Name).
+			Str("catalog", catalogDirName(group.Catalog)).
+			Str("path", dir).
+			Str("from_state", obs.Prev.String()).
+			Str("to_state", obs.State.String()).
+			Float64("free_percent", obs.FreePercent).
+			Msg("cloud offload disk watermark transitioned")
+		return obs.FreeBytes
+	}
+	cl.Info().
+		Str("op_id", opID).
+		Str("group", group.Metadata.Name).
+		Str("catalog", catalogDirName(group.Catalog)).
+		Str("path", dir).
+		Str("from_state", obs.Prev.String()).
+		Str("to_state", obs.State.String()).
+		Float64("free_percent", obs.FreePercent).
+		Msg("cloud offload disk watermark recovered")
+	return obs.FreeBytes
+}
+
+func (l *lifecycleService) logCloudSegmentSummary(group *GroupConfig, res segmentOffloadResult, pruned bool) {
+	cl := l.cloudLogger()
+	if res.files == 0 && !pruned {
+		cl.Debug().
+			Str("op_id", res.opID).
+			Str("group", group.Metadata.Name).
+			Str("catalog", catalogDirName(group.Catalog)).
+			Str("segment", res.segment).
+			Int("shards", res.shards).
+			Dur("duration", res.duration).
+			Msg("cloud segment already committed")
+		return
+	}
+	cl.Info().
+		Str("op_id", res.opID).
+		Str("group", group.Metadata.Name).
+		Str("catalog", catalogDirName(group.Catalog)).
+		Str("segment", res.segment).
+		Int("shards", res.shards).
+		Int("parts_in", res.partsIn).
+		Int("parts_out", res.partsOut).
+		Int("files", res.files).
+		Int64("bytes", res.bytes).
+		Dur("duration", res.duration).
+		Bool("pruned", pruned).
+		Msg("cloud segment offloaded")
+}
+
+func (l *lifecycleService) processCloudGroup(
+	ctx context.Context,
+	group *GroupConfig,
+	snapshotDir string,
+	tr *timestamp.TimeRange,
+	pruneFn func(suffixes []string) bool,
+) bool {
+	results, offloadErr := l.offloadGroupToCloudWithResults(ctx, group, snapshotDir, tr)
+	if offloadErr != nil {
+		for _, res := range results {
+			l.logCloudSegmentSummary(group, res, false)
+		}
+		return false
+	}
+	pruned := false
+	if l.pruneLocalReplicas && len(results) > 0 && pruneFn != nil {
+		suffixes := make([]string, 0, len(results))
+		for _, res := range results {
+			suffixes = append(suffixes, res.suffix)
+		}
+		pruned = pruneFn(suffixes)
+	}
+	for _, res := range results {
+		l.logCloudSegmentSummary(group, res, pruned)
+	}
+	return true
+}
+
 func (l *lifecycleService) offloadGroupToCloud(
 	ctx context.Context,
 	group *GroupConfig,
 	snapshotDir string,
 	tr *timestamp.TimeRange,
 ) ([]string, error) {
+	results, err := l.offloadGroupToCloudWithResults(ctx, group, snapshotDir, tr)
+	suffixes := make([]string, 0, len(results))
+	for _, res := range results {
+		l.logCloudSegmentSummary(group, res, false)
+		suffixes = append(suffixes, res.suffix)
+	}
+	return suffixes, err
+}
+
+func (l *lifecycleService) offloadGroupToCloudWithResults(
+	ctx context.Context,
+	group *GroupConfig,
+	snapshotDir string,
+	tr *timestamp.TimeRange,
+) ([]segmentOffloadResult, error) {
 	groupDir := filepath.Join(snapshotDir, group.Metadata.Name)
 	if _, err := os.Stat(groupDir); errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -444,8 +627,16 @@ func (l *lifecycleService) offloadGroupToCloud(
 	if err != nil || len(suffixes) == 0 {
 		return nil, err
 	}
+	groupOpID := uuid.NewString()
+	cl := l.cloudLogger()
 	cloudFS, err := l.openCloudFS(ctx, group.CloudStorage)
 	if err != nil {
+		cl.Error().
+			Str("op_id", groupOpID).
+			Str("group", group.Metadata.Name).
+			Str("catalog", catalogDirName(group.Catalog)).
+			Err(err).
+			Msg("failed to open cloud storage filesystem")
 		return nil, err
 	}
 	defer cloudFS.Close()
@@ -458,6 +649,12 @@ func (l *lifecycleService) offloadGroupToCloud(
 		PruneLocalReplicas: l.pruneLocalReplicas,
 	})
 	if err != nil {
+		cl.Error().
+			Str("op_id", groupOpID).
+			Str("group", group.Metadata.Name).
+			Str("catalog", catalogDirName(group.Catalog)).
+			Err(err).
+			Msg("failed to initialize cloud offloader")
 		return nil, err
 	}
 
@@ -468,21 +665,30 @@ func (l *lifecycleService) offloadGroupToCloud(
 
 	segDur := l.calculateTTLDuration(segInterval)
 	pendingBytes, oldestSec := computePendingBacklog(groupDir, suffixes)
-	_, freeBytes, _ := storage.NewDiskWatermarks().FreePercent(groupDir)
+	freeBytes := l.observeCloudDiskWatermark(groupOpID, group, groupDir)
 	l.cloudMonitor.recordBacklog(group.Metadata.Name, groupDir, pendingBytes, oldestSec, freeBytes)
 
 	snapshotID := filepath.Base(snapshotDir)
-	committed := make([]string, 0, len(suffixes))
+	committed := make([]segmentOffloadResult, 0, len(suffixes))
 	for _, suffix := range suffixes {
+		segOpID := uuid.NewString()
 		segDir := filepath.Join(groupDir, "seg-"+suffix)
-		segStart := time.Now()
-		if err := offloader.offloadSegment(ctx, group, suffix, segDir, snapshotID); err != nil {
-			return committed, err
+		res, segErr := offloader.offloadSegmentWithStats(ctx, segOpID, group, suffix, segDir, snapshotID)
+		if segErr != nil {
+			cl.Error().
+				Str("op_id", segOpID).
+				Str("group", group.Metadata.Name).
+				Str("catalog", catalogDirName(group.Catalog)).
+				Str("segment", res.segment).
+				Dur("duration", res.duration).
+				Err(segErr).
+				Msg("cloud segment offload failed")
+			return committed, segErr
 		}
-		l.cloudMonitor.recordSegmentSLA(group.Metadata.Name, time.Since(segStart), segDur)
-		committed = append(committed, suffix)
+		l.cloudMonitor.recordSegmentSLA(segOpID, group.Metadata.Name, res.segment, res.duration, segDur)
+		committed = append(committed, res)
 	}
-	_, freeAfter, _ := storage.NewDiskWatermarks().FreePercent(groupDir)
+	freeAfter := l.observeCloudDiskWatermark(groupOpID, group, groupDir)
 	l.cloudMonitor.recordBacklog(group.Metadata.Name, groupDir, 0, 0, freeAfter)
 	return committed, nil
 }

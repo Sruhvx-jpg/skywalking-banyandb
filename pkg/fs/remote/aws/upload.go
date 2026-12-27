@@ -63,7 +63,7 @@ func (s *s3FS) Upload(ctx context.Context, path string, data io.Reader) error {
 		ChecksumAlgorithm: tmtypes.ChecksumAlgorithm(s.checksumAlgorithm),
 		StorageClass:      tmtypes.StorageClass(s.storageClass),
 	})
-	return wrapS3Error(err)
+	return s.handleError("Upload", err)
 }
 
 // UploadIfNotExists writes data to path only when no cloud object exists at that key yet.
@@ -80,5 +80,5 @@ func (s *s3FS) UploadIfNotExists(ctx context.Context, path string, data io.Reade
 		ChecksumAlgorithm: s.checksumAlgorithm,
 		StorageClass:      s.storageClass,
 	})
-	return wrapS3Error(err)
+	return s.handleError("UploadIfNotExists", err)
 }

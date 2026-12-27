@@ -28,10 +28,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 
 	commonv1 "github.com/apache/skywalking-banyandb/api/proto/banyandb/common/v1"
+	"github.com/apache/skywalking-banyandb/banyand/internal/storage"
 	"github.com/apache/skywalking-banyandb/pkg/fs/remote"
+	"github.com/apache/skywalking-banyandb/pkg/logger"
 	"github.com/apache/skywalking-banyandb/pkg/timestamp"
 )
 
@@ -259,5 +262,73 @@ func TestCloudOffloader(t *testing.T) {
 		_, err = svc.offloadGroupToCloud(ctx, gc, snapDir, tr)
 		require.ErrorIs(t, err, remote.ErrQuotaExceeded)
 		require.Equal(t, int32(1), cloudFS.uploadCalls.Load(), "cooldown must skip S3 upload")
+	})
+
+	t.Run("cruise_logging_emits_one_summary_per_segment_and_watermark_transitions", func(t *testing.T) {
+		sink := attachLifecycleLogSink(t)
+
+		snapDir := filepath.Join(t.TempDir(), "20260610T000000")
+		segDir := filepath.Join(snapDir, "sw_metric", "seg-20260601")
+		require.NoError(t, os.MkdirAll(filepath.Join(segDir, "shard-0", "0000000000000001"), 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(segDir, "metadata"), []byte("seg-meta"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(segDir, "shard-0", "0000000000000001", "meta.bin"), []byte("part-meta"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(segDir, "shard-0", "0000000000000001", "primary.bin"), []byte("part-data"), 0o600))
+
+		freeBytes := uint64(150) // 15% -> triggers compaction_paused transition on first check, then stays steady
+		wm := storage.NewDiskWatermarks().WithUsageFunc(func(string) (storage.DiskUsageStats, error) {
+			return storage.DiskUsageStats{TotalBytes: 1000, FreeBytes: freeBytes}, nil
+		})
+
+		cloudFS := newAuditMemCloudFS()
+		svc := &lifecycleService{
+			progressFilePath:   filepath.Join(t.TempDir(), "progress.json"),
+			pruneLocalReplicas: true,
+			cloudL:             logger.GetLogger("lifecycle", "cloud-offload"),
+			diskWatermarks:     wm,
+			cloudFSFactory: func(context.Context, *commonv1.CloudStorage) (remote.FS, error) {
+				return cloudFS, nil
+			},
+		}
+		gc := &GroupConfig{
+			Group: &commonv1.Group{
+				Metadata: &commonv1.Metadata{Name: "sw_metric", ModRevision: 3},
+				Catalog:  commonv1.Catalog_CATALOG_MEASURE,
+			},
+			SegmentInterval: dayInterval(1),
+			CloudStorage:    &commonv1.CloudStorage{Provider: "s3", Target: "b1"},
+			SelfNodeID:      "node-1",
+		}
+		tr := &timestamp.TimeRange{End: time.Date(2026, 6, 5, 0, 0, 0, 0, time.Local), IncludeStart: true}
+
+		var prunedSuffixes []string
+		ok := svc.processCloudGroup(ctx, gc, snapDir, tr, func(suffixes []string) bool {
+			prunedSuffixes = suffixes
+			return true
+		})
+		require.True(t, ok)
+		require.Equal(t, []string{"20260601"}, prunedSuffixes)
+		require.Equal(t, int32(3), cloudFS.uploadCalls.Load())
+
+		records := sink.matching("LIFECYCLE.CLOUD-OFFLOAD")
+		// Exactly 1 disk watermark transition Warn (not 2 despite pre+post checks) + 1 Info segment summary (not 3 per-file lines).
+		require.Len(t, records, 2)
+
+		require.Equal(t, zerolog.WarnLevel, records[0].level)
+		require.Equal(t, "normal", records[0].fields["from_state"])
+		require.Equal(t, "compaction_paused", records[0].fields["to_state"])
+
+		summary := records[1]
+		require.Equal(t, zerolog.InfoLevel, summary.level)
+		require.NotEmpty(t, summary.fields["op_id"])
+		require.Equal(t, "sw_metric", summary.fields["group"])
+		require.Equal(t, "measure", summary.fields["catalog"])
+		require.Equal(t, "seg-20260601", summary.fields["segment"])
+		require.Equal(t, float64(1), summary.fields["shards"])
+		require.Equal(t, float64(1), summary.fields["parts_in"])
+		require.Equal(t, float64(1), summary.fields["parts_out"])
+		require.Equal(t, float64(3), summary.fields["files"])
+		require.Equal(t, float64(len("seg-meta")+len("part-meta")+len("part-data")), summary.fields["bytes"])
+		require.Contains(t, summary.fields, "duration")
+		require.Equal(t, true, summary.fields["pruned"])
 	})
 }

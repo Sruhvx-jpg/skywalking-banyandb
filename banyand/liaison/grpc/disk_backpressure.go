@@ -22,10 +22,12 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/apache/skywalking-banyandb/banyand/internal/storage"
+	"github.com/apache/skywalking-banyandb/pkg/logger"
 )
 
 type diskBackpressureGuard struct {
 	watermarks *storage.DiskWatermarks
+	l          *logger.Logger
 	path       string
 }
 
@@ -33,7 +35,28 @@ func (g *diskBackpressureGuard) check() error {
 	if g == nil || g.watermarks == nil || g.path == "" {
 		return nil
 	}
-	if g.watermarks.RejectIngestion(g.path) {
+	obs, err := g.watermarks.Observe(g.path)
+	if err != nil {
+		return nil
+	}
+	if obs.Changed && g.l != nil {
+		if obs.State == storage.DiskWatermarkIngestionRejected {
+			g.l.Error().
+				Str("path", g.path).
+				Str("from_state", obs.Prev.String()).
+				Str("to_state", obs.State.String()).
+				Float64("free_percent", obs.FreePercent).
+				Msg("disk watermark transitioned to ingestion rejection")
+		} else if obs.Prev == storage.DiskWatermarkIngestionRejected {
+			g.l.Info().
+				Str("path", g.path).
+				Str("from_state", obs.Prev.String()).
+				Str("to_state", obs.State.String()).
+				Float64("free_percent", obs.FreePercent).
+				Msg("disk watermark recovered from ingestion rejection")
+		}
+	}
+	if obs.State == storage.DiskWatermarkIngestionRejected {
 		return status.Errorf(codes.ResourceExhausted, "local disk free space below %.0f%% on %s", g.watermarks.IngestionRejectFreePercent, g.path)
 	}
 	return nil

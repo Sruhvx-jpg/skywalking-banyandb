@@ -84,6 +84,36 @@ func isPreconditionFailed(err error) bool {
 	return apiErr.ErrorCode() == "PreconditionFailed"
 }
 
+func httpStatusCode(err error) int {
+	var respErr *smithyhttp.ResponseError
+	if errors.As(err, &respErr) {
+		return respErr.HTTPStatusCode()
+	}
+	return 0
+}
+
+func isRateLimited(err error) bool {
+	if err == nil {
+		return false
+	}
+
+	if code := httpStatusCode(err); code == http.StatusTooManyRequests || code == http.StatusServiceUnavailable {
+		return true
+	}
+
+	var apiErr smithy.APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+
+	switch apiErr.ErrorCode() {
+	case "SlowDown", "Throttling", "ThrottlingException", "RequestLimitExceeded":
+		return true
+	default:
+		return false
+	}
+}
+
 func wrapS3Error(err error) error {
 	if err == nil {
 		return nil

@@ -33,6 +33,7 @@ import (
 
 	internalencoding "github.com/apache/skywalking-banyandb/banyand/internal/encoding"
 	"github.com/apache/skywalking-banyandb/banyand/internal/sidx"
+	"github.com/apache/skywalking-banyandb/banyand/internal/storage"
 	pkgbytes "github.com/apache/skywalking-banyandb/pkg/bytes"
 	"github.com/apache/skywalking-banyandb/pkg/cgroups"
 	"github.com/apache/skywalking-banyandb/pkg/encoding"
@@ -385,15 +386,35 @@ func (tst *tsTable) mergeLoop(merges chan *mergerIntroduction, flusherNotifier w
 		case <-ew.Watch():
 			if curSnapshot := tst.currentSnapshot(); curSnapshot != nil {
 				if curSnapshot.epoch > lastProcessedEpoch {
-					if tst.diskWatermarks != nil && tst.diskWatermarks.PauseCompaction(tst.root) {
-						tst.l.Warn().Str("root", tst.root).Msg("pausing background compaction: free disk below 20%")
-						watchEpoch := curSnapshot.epoch
-						curSnapshot.decRef()
-						ew = flusherNotifier.Add(watchEpoch, tst.loopCloser.CloseNotify())
-						if ew == nil {
-							return
+					if tst.diskWatermarks != nil {
+						if obs, obsErr := tst.diskWatermarks.Observe(tst.root); obsErr == nil {
+							if obs.Changed {
+								if obs.State != storage.DiskWatermarkNormal {
+									tst.l.Warn().
+										Str("root", tst.root).
+										Str("from_state", obs.Prev.String()).
+										Str("to_state", obs.State.String()).
+										Float64("free_percent", obs.FreePercent).
+										Msg("pausing background compaction due to disk watermark")
+								} else {
+									tst.l.Info().
+										Str("root", tst.root).
+										Str("from_state", obs.Prev.String()).
+										Str("to_state", obs.State.String()).
+										Float64("free_percent", obs.FreePercent).
+										Msg("resuming background compaction after disk watermark recovery")
+								}
+							}
+							if obs.State != storage.DiskWatermarkNormal {
+								watchEpoch := curSnapshot.epoch
+								curSnapshot.decRef()
+								ew = flusherNotifier.Add(watchEpoch, tst.loopCloser.CloseNotify())
+								if ew == nil {
+									return
+								}
+								continue
+							}
 						}
-						continue
 					}
 					if triggerErr := tst.triggerMerge(); triggerErr != nil {
 						curSnapshot.decRef()
